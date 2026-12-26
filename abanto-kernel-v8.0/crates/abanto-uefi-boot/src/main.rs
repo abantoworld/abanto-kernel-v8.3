@@ -490,6 +490,14 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     let adm_ata_ahci_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\ata_ahci.adm", &mut pbuf));
     let adm_netstack_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\netstack.adm", &mut pbuf));
     let adm_asutra_gpu_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\asutra_gpu.adm", &mut pbuf));
+    let adm_acpi_power_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\acpi_power.adm", &mut pbuf));
+    let adm_ps2_mouse_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\ps2_mouse.adm", &mut pbuf));
+    let adm_usb_hid_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\usb_xhci_hid.adm", &mut pbuf));
+    let adm_hybrid_input_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\hybrid_input.adm", &mut pbuf));
+    let adm_nvme_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\nvme.adm", &mut pbuf));
+    let adm_disk_setup_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\disk_setup.adm", &mut pbuf));
+    let aep_chrome_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\chrome.aep", &mut pbuf));
+    let aep_keyboard_mod = read_esp_file(bs, root, utf16_lit(b"\\samples\\keyboard.aep", &mut pbuf));
 
     // 2. Capture GOP framebuffer info
     let mut gop_raw: *mut u8 = core::ptr::null_mut();
@@ -652,7 +660,7 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
         ScanoutSurface::EMPTY
     };
 
-    // Populate staged boot capsules (bounded by MAX_BOOT_CAPSULES = 24, CAPSULE_NAME_BYTES = 32).
+    // Populate staged boot capsules (bounded by MAX_BOOT_CAPSULES = 32, CAPSULE_NAME_BYTES = 64).
     push_capsule(handoff, os_mod, CapsuleRole::DomainSupervisor, b"abanto://boot/abanto-os.aos");
     push_capsule(handoff, gui_mod, CapsuleRole::SpatialCompositor, b"abanto://boot/asutra-gui.aui");
     push_capsule(handoff, adm_v1_mod, CapsuleRole::HardwareModule, b"abanto://samples/audio.adm");
@@ -664,6 +672,14 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
     push_capsule(handoff, adm_ata_ahci_mod, CapsuleRole::HardwareModule, b"abanto://samples/ata_ahci.adm");
     push_capsule(handoff, adm_netstack_mod, CapsuleRole::HardwareModule, b"abanto://samples/netstack.adm");
     push_capsule(handoff, adm_asutra_gpu_mod, CapsuleRole::HardwareModule, b"abanto://samples/asutra_gpu.adm");
+    push_capsule(handoff, adm_acpi_power_mod, CapsuleRole::HardwareModule, b"abanto://samples/acpi_power.adm");
+    push_capsule(handoff, adm_ps2_mouse_mod, CapsuleRole::HardwareModule, b"abanto://samples/ps2_mouse.adm");
+    push_capsule(handoff, adm_usb_hid_mod, CapsuleRole::HardwareModule, b"abanto://samples/usb_xhci_hid.adm");
+    push_capsule(handoff, adm_hybrid_input_mod, CapsuleRole::HardwareModule, b"abanto://samples/hybrid_input.adm");
+    push_capsule(handoff, adm_nvme_mod, CapsuleRole::HardwareModule, b"abanto://samples/nvme.adm");
+    push_capsule(handoff, adm_disk_setup_mod, CapsuleRole::HardwareModule, b"abanto://samples/disk_setup.adm");
+    push_capsule(handoff, aep_chrome_mod, CapsuleRole::UserSandboxApp, b"abanto://samples/chrome.aep");
+    push_capsule(handoff, aep_keyboard_mod, CapsuleRole::UserSandboxApp, b"abanto://samples/keyboard.aep");
 
     // Populate physical memory spans from UEFI memory map (EfiLoaderData stays protected as NucleusImage).
     let mut span_cnt = 0usize;

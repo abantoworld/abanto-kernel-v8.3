@@ -57,6 +57,8 @@ jobs:
         run: |
           cd abanto-kernel-v8.0
           cargo xtask build --release
+          test -s build/abanto.img
+          test -s build/abanto-real-pc.img
 
       - name: Run Headless QEMU Boot & Serial Verification
         run: |
@@ -73,6 +75,8 @@ jobs:
             -device nvme,serial=ABANTO01,drive=nvm \
             -boot c \
             -display none \
+            -d int,cpu_reset \
+            -D qemu_int.log \
             -serial file:serial.log \
             -no-reboot || true
 
@@ -88,5 +92,7 @@ jobs:
           name: abanto-v8-build-artifacts
           path: |
             abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/build/abanto-real-pc.img
             abanto-kernel-v8.0/build/nvme_persist.img
             abanto-kernel-v8.0/serial.log
+            abanto-kernel-v8.0/qemu_int.log

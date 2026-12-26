@@ -70,10 +70,13 @@ pub const SVC_KIND_AEP: u8 = PKG_KIND_AEP;
 
 /// Canonical well-known service names for ABANTO-OS modules.
 pub const SVC_BLOCK_ATA_AHCI: &[u8] = b"block.ata_ahci";
+pub const SVC_BLOCK_NVME: &[u8] = b"block.nvme";
 pub const SVC_FS_ABANTOFS: &[u8] = b"fs.abantofs";
 pub const SVC_POWER_ACPI: &[u8] = b"power.acpi";
 pub const SVC_GFX_GDI_V1: &[u8] = b"gfx.gdi.v1";
 pub const SVC_INPUT_HYBRID: &[u8] = b"input.hybrid";
+pub const SVC_USB_HID: &[u8] = b"input.usb_hid";
+pub const SVC_AUDIO_HDA: &[u8] = b"audio.hda";
 pub const SVC_NET_STACK: &[u8] = b"net.stack";
 pub const SVC_DISK_SETUP: &[u8] = b"disk.setup";
 pub const SVC_APP_SETUP: &[u8] = b"app.setup";

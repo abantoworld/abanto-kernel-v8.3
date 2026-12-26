@@ -959,6 +959,89 @@ pub fn boot_autoload_disk_setup_driver(console_cap: u64, mod_cap: u64, volume: &
     }
 }
 
+pub fn boot_autoload_nvme_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/nvme.adm";
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] nvme.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
+    let rc_nvme = {
+        let local_bytes = local_len.map(|n| &scratch[..n]);
+        let req = AdmLifecycleRequest::from_path(b"nvme", path, local_bytes);
+        ab_module_install(mod_cap, &req)
+    };
+    if rc_nvme >= 0 {
+        let _ = crate::services::register_service(
+            abanto_sdk::SVC_BLOCK_NVME,
+            abanto_abi::nvme_conduit::ADM_ID_NVME,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+            0,
+        );
+        write_str(
+            console_cap,
+            "[APM-BOOT] Hot-loaded abanto://samples/nvme.adm into slot #",
+        );
+        write_u64_dec(console_cap, rc_nvme as u64);
+        write_str(console_cap, " (svc=block.nvme | CoW Persist + Conduit)\n");
+    } else {
+        write_str(
+            console_cap,
+            "[APM-BOOT] nvme.adm not auto-loaded (install via `apm install abanto://samples/nvme.adm`)\n",
+        );
+    }
+}
+
+pub fn boot_autoload_audio_driver(console_cap: u64, mod_cap: u64, volume: &mut FsClient) {
+    let path = b"abanto://samples/audio.adm";
+    let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
+    let local_len = try_read_pkg_from_vfs(volume, path, scratch);
+    if local_len.is_none() && !is_pkg_in_catalog(mod_cap, path) {
+        write_str(
+            console_cap,
+            "[APM-BOOT] audio.adm not staged in VFS/catalog; skipping auto-load.\n",
+        );
+        return;
+    }
+    let raw_hdr_id = local_len
+        .and_then(|n| abanto_sdk::read_package_header_id(&scratch[..n]))
+        .map(|(_, id)| id)
+        .unwrap_or(101);
+    let rc_aud = {
+        let local_bytes = local_len.map(|n| &scratch[..n]);
+        let req = AdmLifecycleRequest::from_path(b"audio", path, local_bytes);
+        ab_module_install(mod_cap, &req)
+    };
+    if rc_aud >= 0 {
+        let assigned_id = crate::services::register_module_service(
+            b"audio",
+            raw_hdr_id,
+            PKG_KIND_ADM,
+            abanto_abi::module_lifecycle::ADM_VERSION,
+            0,
+        );
+        write_str(
+            console_cap,
+            "[APM-BOOT] Hot-loaded abanto://samples/audio.adm into slot #",
+        );
+        write_u64_dec(console_cap, rc_aud as u64);
+        write_str(console_cap, " (svc=audio.hda, id=");
+        write_u64_dec(console_cap, assigned_id as u64);
+        write_str(console_cap, ")\n");
+    } else {
+        write_str(
+            console_cap,
+            "[APM-BOOT] audio.adm not auto-loaded (install via `apm install abanto://samples/audio.adm`)\n",
+        );
+    }
+}
+
 fn write_ipv4(console_cap: u64, ip: [u8; 4]) {
     write_u64_dec(console_cap, ip[0] as u64);
     write_str(console_cap, ".");

@@ -67,6 +67,12 @@ struct IdtDescriptor {
 
 #[inline(always)]
 fn hw_irq_common_dispatch(vector: u8) {
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_IRQ,
+        vector as u16,
+        0,
+        0,
+    );
     record_hw_irq(vector);
     match vector {
         IRQ_VEC_NVME => {
@@ -241,6 +247,12 @@ unsafe fn ensure_kernel_gs_for_fault(cs: u64) {
 extern "x86-interrupt" fn ud_handler(frame: InterruptFrame) {
     unsafe { ensure_kernel_gs_for_fault(frame.cs) };
     let dom_id = crate::proc::domain::active_domain_id();
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_TRAP,
+        6,
+        frame.rip,
+        dom_id as i64,
+    );
     if dom_id != 0 {
         crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
@@ -262,6 +274,12 @@ extern "x86-interrupt" fn ud_handler(frame: InterruptFrame) {
 
 extern "x86-interrupt" fn df_handler(frame: InterruptFrame, err: u64) -> ! {
     unsafe { ensure_kernel_gs_for_fault(frame.cs) };
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_TRAP,
+        8,
+        frame.rip,
+        err as i64,
+    );
     crate::kprintln!(
         "[FAULT #DF] cpu={} err={:#x} rip={:#x} cs={:#x} rsp={:#x}",
         crate::arch::smp::current_cpu_id(),
@@ -276,6 +294,12 @@ extern "x86-interrupt" fn df_handler(frame: InterruptFrame, err: u64) -> ! {
 extern "x86-interrupt" fn gp_handler(frame: InterruptFrame, err: u64) {
     unsafe { ensure_kernel_gs_for_fault(frame.cs) };
     let dom_id = crate::proc::domain::active_domain_id();
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_TRAP,
+        13,
+        frame.rip,
+        err as i64,
+    );
     if dom_id != 0 {
         crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
@@ -308,6 +332,12 @@ extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
         cr2 = 0;
     }
     let dom_id = crate::proc::domain::active_domain_id();
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_TRAP,
+        14,
+        cr2,
+        err as i64,
+    );
     if dom_id != 0 {
         crate::proc::gdi_mgr::revoke_domain_gdi_resources(dom_id);
         let _ = crate::proc::grant_revoke_all_for_domain(dom_id);
@@ -360,13 +390,20 @@ pub extern "C" fn lapic_timer_irq_dispatch(frame: &mut TrapFrame) -> u64 {
     }
 
     record_timer_tick(IRQ_BIT_TIMER);
+    crate::nucleus::time_travel::record_flight_event(
+        crate::nucleus::time_travel::FLIGHT_KIND_IRQ,
+        LAPIC_TIMER_VECTOR as u16,
+        frame.rip,
+        0,
+    );
     let ticks = crate::arch::smp::current_cpu()
         .timer_ticks
         .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     process_local_tlb_shootdown();
 
-    // Trigger deterministic self-healing watchdog sweep periodically on BSP
+    // Trigger deterministic self-healing watchdog sweep and live-patch epoch progression on BSP
     if crate::arch::smp::current_cpu_id() == 0 && (ticks & 0x3F) == 0 {
+        let _ = crate::nucleus::live_patch::advance_quiescent_epoch();
         let _ = crate::nucleus::akb_watchdog_sweep(0);
     }
 

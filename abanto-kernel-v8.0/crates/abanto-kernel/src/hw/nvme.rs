@@ -402,6 +402,16 @@ pub fn register_custom_block_device(
     }
 }
 
+pub fn current_custom_block_device() -> Option<CustomBlockDevice> {
+    unsafe { CUSTOM_BLOCK_DEVICE }
+}
+
+pub unsafe fn restore_custom_block_device(dev: Option<CustomBlockDevice>) {
+    unsafe {
+        CUSTOM_BLOCK_DEVICE = dev;
+    }
+}
+
 pub fn has_custom_block_device() -> bool {
     unsafe { CUSTOM_BLOCK_DEVICE.is_some() }
 }

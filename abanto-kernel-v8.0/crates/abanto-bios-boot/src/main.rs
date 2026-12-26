@@ -34,15 +34,23 @@ const KERNEL_LOAD_PHYS: u64 = 0x0020_0000;
 const OS_LOAD_PHYS: u64 = 0x0080_0000;
 const GUI_LOAD_PHYS: u64 = 0x00A0_0000;
 const ADM_V1_LOAD_PHYS: u64 = 0x00C0_0000;
-const ADM_V2_LOAD_PHYS: u64 = 0x00D0_0000;
-const AEP_VIDEO_LOAD_PHYS: u64 = 0x00E0_0000;
-const AEP_FIREFOX_LOAD_PHYS: u64 = 0x00F0_0000;
-const ADM_ABANTOFS_LOAD_PHYS: u64 = 0x0100_0000;
-const ADM_ABANTOFS_V25_LOAD_PHYS: u64 = 0x0120_0000;
-const ADM_ATA_AHCI_LOAD_PHYS: u64 = 0x0130_0000;
-const ADM_NETSTACK_LOAD_PHYS: u64 = 0x0140_0000;
-const ADM_ASUTRA_GPU_LOAD_PHYS: u64 = 0x0150_0000;
-const BUMP_START_PHYS: u64 = 0x0160_0000;
+const ADM_V2_LOAD_PHYS: u64 = 0x00C8_0000;
+const AEP_VIDEO_LOAD_PHYS: u64 = 0x00D0_0000;
+const AEP_FIREFOX_LOAD_PHYS: u64 = 0x00D8_0000;
+const ADM_ABANTOFS_LOAD_PHYS: u64 = 0x00E0_0000;
+const ADM_ABANTOFS_V25_LOAD_PHYS: u64 = 0x00E8_0000;
+const ADM_ATA_AHCI_LOAD_PHYS: u64 = 0x00F0_0000;
+const ADM_NETSTACK_LOAD_PHYS: u64 = 0x00F8_0000;
+const ADM_ASUTRA_GPU_LOAD_PHYS: u64 = 0x0100_0000;
+const ADM_ACPI_POWER_LOAD_PHYS: u64 = 0x0108_0000;
+const ADM_PS2_MOUSE_LOAD_PHYS: u64 = 0x0110_0000;
+const ADM_USB_HID_LOAD_PHYS: u64 = 0x0118_0000;
+const ADM_HYBRID_INPUT_LOAD_PHYS: u64 = 0x0120_0000;
+const ADM_NVME_LOAD_PHYS: u64 = 0x0128_0000;
+const ADM_DISK_SETUP_LOAD_PHYS: u64 = 0x0130_0000;
+const AEP_CHROME_LOAD_PHYS: u64 = 0x0138_0000;
+const AEP_KEYBOARD_LOAD_PHYS: u64 = 0x0140_0000;
+const BUMP_START_PHYS: u64 = 0x0180_0000;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -292,7 +300,7 @@ _stage2_start:
     mov ah, 0x42
     int 0x13
 
-    # 4. Load kernel (0x0020_0000), OS (0x0080_0000), GUI (0x00A0_0000), ADM (0x00C0/0x00D0), AEP (0x00E0/0x00F0)
+    # 4. Load kernel (0x0020_0000), OS (0x0080_0000), GUI (0x00A0_0000), and all ADM/AEP capsules (0x00C0_0000..0x0140_0000, 512 KiB stride)
     mov esi, dword ptr [0x7E10]
     mov ecx, dword ptr [0x7E18]
     mov edi, 0x00200000
@@ -308,49 +316,21 @@ _stage2_start:
     mov edi, 0x00A00000
     call load_blob_16
 
-    mov esi, dword ptr [0x7E40]
-    mov ecx, dword ptr [0x7E48]
-    mov edi, 0x00C00000
+    mov bx, 0x7E40
+    mov edx, 0x00C00000
+.Lload_caps_loop:
+    push bx
+    push edx
+    mov esi, dword ptr [bx]
+    mov ecx, dword ptr [bx + 8]
+    mov edi, edx
     call load_blob_16
-
-    mov esi, dword ptr [0x7E50]
-    mov ecx, dword ptr [0x7E58]
-    mov edi, 0x00D00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E60]
-    mov ecx, dword ptr [0x7E68]
-    mov edi, 0x00E00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E70]
-    mov ecx, dword ptr [0x7E78]
-    mov edi, 0x00F00000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E80]
-    mov ecx, dword ptr [0x7E88]
-    mov edi, 0x01000000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7E90]
-    mov ecx, dword ptr [0x7E98]
-    mov edi, 0x01200000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7EA0]
-    mov ecx, dword ptr [0x7EA8]
-    mov edi, 0x01300000
-    call load_blob_16
-    mov esi, dword ptr [0x7EB0]
-    mov ecx, dword ptr [0x7EB8]
-    mov edi, 0x01400000
-    call load_blob_16
-
-    mov esi, dword ptr [0x7EC0]
-    mov ecx, dword ptr [0x7EC8]
-    mov edi, 0x01500000
-    call load_blob_16
+    pop edx
+    pop bx
+    add bx, 16
+    add edx, 0x00080000
+    cmp bx, 0x7F50
+    jb .Lload_caps_loop
 
     # 5. Transition permanently to 32-bit PM -> build 4-level HHDM page tables -> 64-bit LM
     cli
@@ -693,6 +673,22 @@ struct AbantoBootManifest {
     adm_netstack_bytes: u64,
     adm_asutra_gpu_lba: u64,
     adm_asutra_gpu_bytes: u64,
+    adm_acpi_power_lba: u64,
+    adm_acpi_power_bytes: u64,
+    adm_ps2_mouse_lba: u64,
+    adm_ps2_mouse_bytes: u64,
+    adm_usb_hid_lba: u64,
+    adm_usb_hid_bytes: u64,
+    adm_hybrid_input_lba: u64,
+    adm_hybrid_input_bytes: u64,
+    adm_nvme_lba: u64,
+    adm_nvme_bytes: u64,
+    adm_disk_setup_lba: u64,
+    adm_disk_setup_bytes: u64,
+    aep_chrome_lba: u64,
+    aep_chrome_bytes: u64,
+    aep_keyboard_lba: u64,
+    aep_keyboard_bytes: u64,
 }
 
 #[repr(C, packed)]
@@ -1135,7 +1131,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         ScanoutSurface::EMPTY
     };
 
-    // Stage sovereign boot capsules (bounded by MAX_BOOT_CAPSULES = 24, CAPSULE_NAME_BYTES = 32).
+    // Stage sovereign boot capsules (bounded by MAX_BOOT_CAPSULES = 32, CAPSULE_NAME_BYTES = 64).
     push_capsule(handoff, OS_LOAD_PHYS, manifest.os_bytes, CapsuleRole::DomainSupervisor, b"abanto://boot/abanto-os.aos");
     push_capsule(handoff, GUI_LOAD_PHYS, manifest.gui_bytes, CapsuleRole::SpatialCompositor, b"abanto://boot/asutra-gui.aui");
     push_capsule(handoff, ADM_V1_LOAD_PHYS, manifest.adm_v1_bytes, CapsuleRole::HardwareModule, b"abanto://samples/audio.adm");
@@ -1147,6 +1143,14 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     push_capsule(handoff, ADM_ATA_AHCI_LOAD_PHYS, manifest.adm_ata_ahci_bytes, CapsuleRole::HardwareModule, b"abanto://samples/ata_ahci.adm");
     push_capsule(handoff, ADM_NETSTACK_LOAD_PHYS, manifest.adm_netstack_bytes, CapsuleRole::HardwareModule, b"abanto://samples/netstack.adm");
     push_capsule(handoff, ADM_ASUTRA_GPU_LOAD_PHYS, manifest.adm_asutra_gpu_bytes, CapsuleRole::HardwareModule, b"abanto://samples/asutra_gpu.adm");
+    push_capsule(handoff, ADM_ACPI_POWER_LOAD_PHYS, manifest.adm_acpi_power_bytes, CapsuleRole::HardwareModule, b"abanto://samples/acpi_power.adm");
+    push_capsule(handoff, ADM_PS2_MOUSE_LOAD_PHYS, manifest.adm_ps2_mouse_bytes, CapsuleRole::HardwareModule, b"abanto://samples/ps2_mouse.adm");
+    push_capsule(handoff, ADM_USB_HID_LOAD_PHYS, manifest.adm_usb_hid_bytes, CapsuleRole::HardwareModule, b"abanto://samples/usb_xhci_hid.adm");
+    push_capsule(handoff, ADM_HYBRID_INPUT_LOAD_PHYS, manifest.adm_hybrid_input_bytes, CapsuleRole::HardwareModule, b"abanto://samples/hybrid_input.adm");
+    push_capsule(handoff, ADM_NVME_LOAD_PHYS, manifest.adm_nvme_bytes, CapsuleRole::HardwareModule, b"abanto://samples/nvme.adm");
+    push_capsule(handoff, ADM_DISK_SETUP_LOAD_PHYS, manifest.adm_disk_setup_bytes, CapsuleRole::HardwareModule, b"abanto://samples/disk_setup.adm");
+    push_capsule(handoff, AEP_CHROME_LOAD_PHYS, manifest.aep_chrome_bytes, CapsuleRole::UserSandboxApp, b"abanto://samples/chrome.aep");
+    push_capsule(handoff, AEP_KEYBOARD_LOAD_PHYS, manifest.aep_keyboard_bytes, CapsuleRole::UserSandboxApp, b"abanto://samples/keyboard.aep");
 
     // Discover SMP topology from ACPI MADT; kernel `init_smp_cores` executes AP INIT-SIPI-SIPI.
     let mut lapic_ids = [0u32; MAX_BOOT_CORES];

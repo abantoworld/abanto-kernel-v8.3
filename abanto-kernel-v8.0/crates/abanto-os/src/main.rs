@@ -145,12 +145,17 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     }
 
     if let Some(mc) = mod_cap {
+        cli::boot_autoload_nvme_driver(console_cap, mc, &mut volume);
         cli::boot_autoload_power_driver(console_cap, mc, &mut volume);
         cli::boot_autoload_netstack_driver(console_cap, mc, &mut volume);
         // Exclusive unified input driver (hybrid_input.adm) prevents port-stealing conflict on 0x60/0x64.
         cli::boot_autoload_hybrid_input_driver(console_cap, mc, &mut volume);
+        // USB xHCI HID driver (PCI MMIO only, safe alongside hybrid_input.adm).
+        cli::boot_autoload_usb_hid_driver(console_cap, mc, &mut volume);
         // Standalone hardware GPU / GDI v1.0 driver (asutra_gpu.adm)
         cli::boot_autoload_gpu_driver(console_cap, mc, &mut volume);
+        // HDA audio driver (audio.adm)
+        cli::boot_autoload_audio_driver(console_cap, mc, &mut volume);
         // Dynamic Auto-ID Disk Setup & OS Deployment driver (disk_setup.adm, id=0 -> >=1000)
         cli::boot_autoload_disk_setup_driver(console_cap, mc, &mut volume);
     }

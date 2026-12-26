@@ -549,6 +549,18 @@ fn find_ata_ahci_pci_device() -> Option<PciDeviceInfo> {
     None
 }
 
+fn find_nvme_pci_device() -> Option<PciDeviceInfo> {
+    unsafe {
+        for i in 0..PCI_CACHE_COUNT {
+            let dev = PCI_CACHE[i];
+            if dev.is_nvme() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
 fn find_xhci_pci_device() -> Option<PciDeviceInfo> {
     unsafe {
         for i in 0..PCI_CACHE_COUNT {
@@ -711,6 +723,8 @@ fn kernel_register_block_device_with_cr3(
     sector_count: u64,
 ) -> i32 {
     if let (Some(r), Some(w)) = (read_lba_fn, write_lba_fn) {
+        let prev_dev = crate::hw::nvme::current_custom_block_device();
+        let (prev_part, prev_verified) = unsafe { (STORAGE_PART_INFO, STORAGE_VERIFIED) };
         crate::hw::nvme::register_custom_block_device(r, w, sector_count, driver_pml4_phys);
         crate::kprintln!(
             "[BLOCK] Registered block device (sectors={}, capacity={} MiB)",
@@ -732,7 +746,18 @@ fn kernel_register_block_device_with_cr3(
                     desc_ok
                 );
                 set_storage_verified(true);
+            } else {
+                set_storage_verified(false);
             }
+        } else if prev_verified && prev_dev.is_some() {
+            unsafe {
+                crate::hw::nvme::restore_custom_block_device(prev_dev);
+                STORAGE_PART_INFO = prev_part;
+                STORAGE_VERIFIED = true;
+            }
+            crate::kprintln!(
+                "[BLOCK] Secondary block device registered (preserving verified primary root disk)."
+            );
         } else {
             unsafe {
                 if STORAGE_PART_INFO.1 == 0 {
@@ -944,6 +969,8 @@ fn prepare_adm_driver_sandbox(
 
     let matched_pci = if hdr.module_id == ADM_ID_ATA_AHCI {
         find_ata_ahci_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
+    } else if hdr.module_id == abanto_abi::nvme_conduit::ADM_ID_NVME {
+        find_nvme_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
     } else if hdr.module_id == ADM_ID_USB_XHCI_HID {
         find_xhci_pci_device().or_else(|| find_matching_pci_device(hdr.pci_vendor_id, hdr.pci_device_id))
     } else if hdr.module_id == ADM_ID_HYBRID_INPUT {
@@ -983,6 +1010,8 @@ fn prepare_adm_driver_sandbox(
             ctx.mmio_phys = mmio_base;
             let map_pages = if hdr.module_id == ADM_ID_USB_XHCI_HID {
                 8usize
+            } else if hdr.module_id == abanto_abi::nvme_conduit::ADM_ID_NVME {
+                4usize
             } else if hdr.module_id == ADM_ID_ATA_AHCI && dev.subclass == 0x06 {
                 2usize
             } else {

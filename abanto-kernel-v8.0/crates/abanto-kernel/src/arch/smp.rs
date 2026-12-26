@@ -445,14 +445,261 @@ pub fn is_scheduler_ready() -> bool {
     SMP_SCHED_READY.load(Ordering::Acquire)
 }
 
+pub const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
+pub const AP_SIPI_PAGE: u8 = 0x08;
+pub const AP_MAILBOX_PHYS: u64 = 0x8E00;
+pub const AP_TRAMPOLINE_MAX_BYTES: usize = (AP_MAILBOX_PHYS - AP_TRAMPOLINE_PHYS) as usize;
+
+/// Fixed physical mailbox at `AP_MAILBOX_PHYS` (`0x8E00`) shared between BSP and one AP at a time.
+#[repr(C, align(64))]
+struct ApLowMailbox {
+    target_cr3: u64,         // +0
+    rust_trampoline_va: u64, // +8
+    slot_ptr: u64,           // +16
+    stack_top: u64,          // +24
+    stage: AtomicU32,        // +32 (0=waiting, 1=RM16, 2=PM32, 3=LM64, 4=rust)
+    _pad: u32,               // +36
+}
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+core::arch::global_asm!(
+    r#"
+.pushsection .rodata.ap_sipi_trampoline, "a"
+.align 16
+.global ap_sipi_trampoline_start
+.global ap_sipi_trampoline_end
+
+.code16
+ap_sipi_trampoline_start:
+    cli
+    cld
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+
+    # Stage 1: AP entered 16-bit Real Mode at SIPI vector 0x08 (0x8000)
+    mov dword ptr [0x8E20], 1
+
+    # Load flat 32/64-bit GDT before enabling Protected Mode
+    .byte 0x66
+    lgdt [0x8000 + (.Lap_sipi_gdtr - ap_sipi_trampoline_start)]
+
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+
+    # Far jump 0x08 : 32-bit PM entry
+    .byte 0x66, 0xEA
+    .4byte 0x8000 + (.Lap_sipi_pm32 - ap_sipi_trampoline_start)
+    .2byte 0x0008
+
+.code32
+.Lap_sipi_pm32:
+    mov ax, 0x0010
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov esp, 0x8E00
+
+    # Stage 2: AP entered 32-bit Protected Mode
+    mov dword ptr [0x8E20], 2
+
+    # Enable CR0.MP (bit 1), clear CR0.EM (bit 2) and CR0.TS (bit 3)
+    mov eax, cr0
+    and eax, 0xFFFFFFF3
+    or  eax, 0x00000002
+    mov cr0, eax
+
+    # Program CR4 before CR3/paging:
+    # PAE(5) | PGE(7) | OSFXSR(9) | OSXMMEXCPT(10) = 0x06A0
+    # + OSXSAVE(18) if CPUID.01H:ECX[26]=1
+    # + FSGSBASE(16) if CPUID.07H:EBX[0]=1
+    mov esi, 0x000006A0
+    xor eax, eax
+    cpuid
+    mov edi, eax
+    cmp edi, 1
+    jb 2f
+    mov eax, 1
+    xor ecx, ecx
+    cpuid
+    test ecx, (1 << 26)
+    jz 1f
+    or esi, (1 << 18)
+1:
+    cmp edi, 7
+    jb 2f
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 1
+    jz 2f
+    or esi, (1 << 16)
+2:
+    mov eax, cr4
+    or eax, esi
+    mov cr4, eax
+
+    # Program IA32_EFER (0xC0000080): SCE(0) | LME(8) + NXE(11) BEFORE loading kernel CR3
+    mov esi, (1 << 8) | (1 << 0)
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb 3f
+    mov eax, 0x80000001
+    xor ecx, ecx
+    cpuid
+    test edx, (1 << 20)
+    jz 3f
+    or esi, (1 << 11)
+3:
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, esi
+    wrmsr
+
+    # Load verified kernel PML4 CR3 ([0x8E00] = AP_MAILBOX_PHYS + 0)
+    mov eax, dword ptr [0x8E00]
+    mov cr3, eax
+
+    # Enable CR0.PG (bit 31) -> Long Mode compatibility sub-mode on identity-mapped 0x80xx
+    mov eax, cr0
+    or eax, 0x80000000
+    mov cr0, eax
+
+    # Far jump 0x18 : 64-bit Long Mode entry
+    .byte 0xEA
+    .4byte 0x8000 + (.Lap_sipi_lm64 - ap_sipi_trampoline_start)
+    .2byte 0x0018
+
+.code64
+.Lap_sipi_lm64:
+    mov ax, 0x0020
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+
+    # Stage 3: AP entered 64-bit Long Mode
+    mov dword ptr [0x8E20], 3
+
+    # Load dedicated 16-byte aligned static AP stack top ([0x8E18] = AP_MAILBOX_PHYS + 24)
+    mov rsp, qword ptr [0x8E18]
+    and rsp, -16
+
+    # RDI = ApBootSlot* ([0x8E10]), RAX = ap_trampoline_entry ([0x8E08])
+    mov rdi, qword ptr [0x8E10]
+    mov rax, qword ptr [0x8E08]
+    jmp rax
+
+.align 16
+.Lap_sipi_gdt:
+    .8byte 0x0000000000000000
+    .8byte 0x00CF9A000000FFFF
+    .8byte 0x00CF92000000FFFF
+    .8byte 0x00AF9A000000FFFF
+    .8byte 0x00CF92000000FFFF
+.Lap_sipi_gdt_end:
+
+.Lap_sipi_gdtr:
+    .2byte .Lap_sipi_gdt_end - .Lap_sipi_gdt - 1
+    .4byte 0x8000 + (.Lap_sipi_gdt - ap_sipi_trampoline_start)
+
+ap_sipi_trampoline_end:
+.popsection
+"#
+);
+
+#[cfg(all(target_arch = "x86_64", not(kani)))]
+extern "C" {
+    static ap_sipi_trampoline_start: u8;
+    static ap_sipi_trampoline_end: u8;
+}
+
+/// Ensures `trampoline_phys` (`0x8000`) is identity-mapped (Present + Writable + Executable, `NX=0`)
+/// in the kernel's `CR3` page tables without clobbering existing 2 MiB / 1 GiB huge-page PDEs/PDPTEs.
+fn ensure_ap_trampoline_identity_mapped(trampoline_phys: u64) -> bool {
+    let kspace = crate::mm::paging::AddressSpace::kernel_active();
+    let hhdm = crate::mm::frame::hhdm_offset();
+    let page_phys = trampoline_phys & !0xFFF;
+
+    if kspace.translate(page_phys).is_none() {
+        return kspace
+            .map_4k(
+                page_phys,
+                page_phys,
+                crate::mm::paging::FLAG_PRESENT | crate::mm::paging::FLAG_WRITABLE,
+            )
+            .is_ok();
+    }
+
+    let pml4_idx = ((page_phys >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((page_phys >> 30) & 0x1FF) as usize;
+    let pd_idx = ((page_phys >> 21) & 0x1FF) as usize;
+    let pt_idx = ((page_phys >> 12) & 0x1FF) as usize;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    unsafe {
+        let pml4 = &mut *((hhdm + kspace.pml4_phys) as *mut crate::mm::paging::PageTable);
+        let e4 = pml4.entries[pml4_idx];
+        if (e4 & crate::mm::paging::FLAG_PRESENT) == 0 {
+            return false;
+        }
+        pml4.entries[pml4_idx] = (e4 & !crate::mm::paging::FLAG_NO_EXECUTE)
+            | crate::mm::paging::FLAG_WRITABLE;
+
+        let pdpt = &mut *((hhdm + (e4 & ADDR_MASK)) as *mut crate::mm::paging::PageTable);
+        let e3 = pdpt.entries[pdpt_idx];
+        if (e3 & crate::mm::paging::FLAG_PRESENT) == 0 {
+            return false;
+        }
+        pdpt.entries[pdpt_idx] = (e3 & !crate::mm::paging::FLAG_NO_EXECUTE)
+            | crate::mm::paging::FLAG_WRITABLE;
+        if (e3 & crate::mm::paging::FLAG_HUGE_1G) != 0 {
+            crate::mm::paging::invlpg(page_phys);
+            return true;
+        }
+
+        let pd = &mut *((hhdm + (e3 & ADDR_MASK)) as *mut crate::mm::paging::PageTable);
+        let e2 = pd.entries[pd_idx];
+        if (e2 & crate::mm::paging::FLAG_PRESENT) == 0 {
+            return false;
+        }
+        pd.entries[pd_idx] = (e2 & !crate::mm::paging::FLAG_NO_EXECUTE)
+            | crate::mm::paging::FLAG_WRITABLE;
+        if (e2 & crate::mm::paging::FLAG_HUGE_2M) != 0 {
+            crate::mm::paging::invlpg(page_phys);
+            return true;
+        }
+
+        let pt = &mut *((hhdm + (e2 & ADDR_MASK)) as *mut crate::mm::paging::PageTable);
+        let e1 = pt.entries[pt_idx];
+        if (e1 & crate::mm::paging::FLAG_PRESENT) == 0 {
+            pt.entries[pt_idx] = page_phys
+                | crate::mm::paging::FLAG_PRESENT
+                | crate::mm::paging::FLAG_WRITABLE;
+        } else {
+            pt.entries[pt_idx] = (e1 & !crate::mm::paging::FLAG_NO_EXECUTE)
+                | crate::mm::paging::FLAG_PRESENT
+                | crate::mm::paging::FLAG_WRITABLE;
+        }
+    }
+    crate::mm::paging::invlpg(page_phys);
+    true
+}
+
 /// Naked AP entry trampoline executing strictly BEFORE any kernel `CR3` switch or Rust call.
 ///
 /// Expects `RDI` = pointer to this core's `ApBootSlot`.
 /// Enforces:
 /// - `CR4.PAE` (5), `CR4.PGE` (7), `CR4.OSFXSR` (9), `CR4.OSXMMEXCPT` (10),
-///   `CR4.FSGSBASE` (16), and `CR4.OSXSAVE` (18 if CPUID.01H:ECX[26]=1).
+///   `CR4.FSGSBASE` (16 if CPUID.07H:EBX[0]=1), and `CR4.OSXSAVE` (18 if CPUID.01H:ECX[26]=1).
 /// - `IA32_EFER.SCE` (0) and `IA32_EFER.NXE` (11 if CPUID.80000001H:EDX[20]=1) on MSR `0xC0000080`.
-/// - x2APIC `EXTD` (bit 10) + `EN` (bit 11) on MSR `0x1B` before touching `0x800+` MSRs.
+/// - x2APIC `EN` (bit 11) -> `EXTD` (bit 10) on MSR `0x1B` before touching `0x800+` MSRs.
 /// - Dedicated static 16-byte aligned stack (`and rsp, -16`).
 /// - Writes `cpu_local_ptr` to `IA32_GS_BASE` (`0xC0000101`) and `IA32_KERNEL_GS_BASE` (`0xC0000102`).
 #[cfg(all(target_arch = "x86_64", not(kani)))]
@@ -475,22 +722,36 @@ pub unsafe extern "C" fn ap_trampoline_entry(_slot: *const ApBootSlot) -> ! {
             "or  rax, 2",
             "mov cr0, rax",
 
-            // 3. Check CPUID.01H:ECX for XSAVE (bit 26) and x2APIC (bit 21)
+            // 3. Probe CPUID for XSAVE (ECX[26]), x2APIC (ECX[21]), and FSGSBASE (leaf 7 EBX[0])
+            "xor r13d, r13d",
+            "mov esi, 0x000006A0",   // PAE(5) | PGE(7) | OSFXSR(9) | OSXMMEXCPT(10)
+            "xor eax, eax",
+            "cpuid",
+            "mov edi, eax",
+            "cmp edi, 1",
+            "jb 2f",
             "mov eax, 1",
             "xor ecx, ecx",
             "cpuid",
-            "mov r13d, ecx", // Save CPUID.01H:ECX
-
-            // 4. Program CR4: PAE(5) | PGE(7) | OSFXSR(9) | OSXMMEXCPT(10) | FSGSBASE(16)
-            "mov rax, cr4",
-            "or  rax, 0x000106A0",
+            "mov r13d, ecx",         // Save CPUID.01H:ECX
             "test r13d, 0x04000000", // CPUID.01H:ECX[26] = XSAVE
+            "jz 1f",
+            "or  esi, 0x00040000",   // CR4.OSXSAVE (bit 18)
+            "1:",
+            "cmp edi, 7",
+            "jb 2f",
+            "mov eax, 7",
+            "xor ecx, ecx",
+            "cpuid",
+            "test ebx, 1",           // CPUID.07H:EBX[0] = FSGSBASE
             "jz 2f",
-            "or  rax, 0x00040000",   // CR4.OSXSAVE (bit 18)
+            "or  esi, 0x00010000",   // CR4.FSGSBASE (bit 16)
             "2:",
+            "mov rax, cr4",
+            "or  rax, rsi",
             "mov cr4, rax",
 
-            // 5. Program IA32_EFER (0xC0000080): SCE(0) and NXE(11) if supported
+            // 4. Program IA32_EFER (0xC0000080): SCE(0) and NXE(11) if supported
             "mov eax, 0x80000001",
             "xor ecx, ecx",
             "cpuid",
@@ -504,17 +765,18 @@ pub unsafe extern "C" fn ap_trampoline_entry(_slot: *const ApBootSlot) -> ! {
             "3:",
             "wrmsr",
 
-            // 6. Enable x2APIC (EXTD bit 10 + EN bit 11) on MSR 0x1B BEFORE any 0x800+ MSR access
+            // 5. Enable APIC EN (bit 11) first, then x2APIC EXTD (bit 10) if supported
             "mov ecx, 0x1B",
             "rdmsr",
             "or  eax, 0x00000800",   // APIC_BASE.EN (bit 11)
+            "wrmsr",
             "test r13d, 0x00200000", // CPUID.01H:ECX[21] = x2APIC
             "jz 4f",
             "or  eax, 0x00000400",   // APIC_BASE.EXTD (bit 10)
-            "4:",
             "wrmsr",
+            "4:",
 
-            // 7. Write per-core CpuLocal address to IA32_GS_BASE (0xC0000101) & KERNEL_GS_BASE
+            // 6. Write per-core CpuLocal address to IA32_GS_BASE (0xC0000101) & KERNEL_GS_BASE
             "mov rax, [r12 + 16]",
             "mov rdx, rax",
             "shr rdx, 32",
@@ -523,14 +785,17 @@ pub unsafe extern "C" fn ap_trampoline_entry(_slot: *const ApBootSlot) -> ! {
             "mov ecx, 0xC0000102",
             "wrmsr",
 
-            // 8. Switch safely to verified kernel CR3 (with PAE/PGE/NXE already active)
+            // 7. Ensure verified kernel CR3 is loaded (PAE/PGE/NXE already active)
             "mov rax, [r12 + 0]",
             "test rax, rax",
             "jz 5f",
+            "mov rcx, cr3",
+            "cmp rcx, rax",
+            "je 5f",
             "mov cr3, rax",
             "5:",
 
-            // 9. Enter Rust AP bringup with 16-byte aligned RSP
+            // 8. Enter Rust AP bringup with 16-byte aligned RSP
             "mov rdi, r12",
             "call {rust_entry}",
             "6:",
@@ -557,7 +822,13 @@ pub extern "C" fn ap_rust_entry(slot_ptr: *const ApBootSlot) -> ! {
     }
     .min(MAX_CPUS - 1);
 
-    unsafe {
+    let apic_id = unsafe {
+        let hhdm = crate::mm::frame::hhdm_offset();
+        if hhdm != 0 {
+            let mbox = &*((hhdm + AP_MAILBOX_PHYS) as *const ApLowMailbox);
+            mbox.stage.store(4, Ordering::Release);
+        }
+
         // Re-verify control registers & x2APIC MSR in Rust before touching LAPIC/IDT/TSS.
         crate::arch::cpu::ensure_cpu_control_regs_on_core();
         crate::arch::apic::ensure_x2apic_msr_on_core();
@@ -584,10 +855,17 @@ pub extern "C" fn ap_rust_entry(slot_ptr: *const ApBootSlot) -> ! {
         crate::mm::paging::enable_pcid_and_pat_on_ap();
         crate::arch::cpu::enable_xsave_on_ap();
         crate::arch::apic::enable_lapic_on_core();
-        block.online.store(true, Ordering::Release);
-    }
+        block.lapic_id
+    };
 
     ONLINE_CORES.fetch_add(1, Ordering::AcqRel);
+    crate::kprintln!("[SMP] AP #{} (apic_id={}) online!", idx, apic_id);
+
+    unsafe {
+        (*core::ptr::addr_of_mut!(CPU_LOCALS[idx]))
+            .online
+            .store(true, Ordering::Release);
+    }
 
     while !is_scheduler_ready() {
         crate::arch::apic::process_local_tlb_shootdown();
@@ -598,7 +876,8 @@ pub extern "C" fn ap_rust_entry(slot_ptr: *const ApBootSlot) -> ! {
 }
 
 /// Wakes AP cores advertised by `ABANTO-BOOT v1` (up to `TARGET_SMP_CORES` / `MAX_CPUS`)
-/// using dedicated static 16-byte aligned stacks and INIT-SIPI-SIPI via Local APIC.
+/// by copying the 16->32->64 AP trampoline to `0x8000` via HHDM, verifying `0x8000` identity
+/// mapping in `CR3`, and waking each AP sequentially with bounded timeout guards.
 pub fn init_smp_cores(handoff: Option<&AbantoBootHandoff>) -> u32 {
     let bsp_lapic = crate::arch::apic::current_lapic_id();
     let kernel_cr3 = crate::mm::paging::read_cr3();
@@ -623,7 +902,56 @@ pub fn init_smp_cores(handoff: Option<&AbantoBootHandoff>) -> u32 {
     let count = cores.len().min(MAX_CPUS).max(1);
     TOTAL_CPUS.store(count, Ordering::Release);
 
+    let mut has_ap = false;
+    for core_slot in cores.iter().take(count) {
+        if core_slot.is_present() && !core_slot.is_bsp() && core_slot.lapic_id != bsp_lapic {
+            has_ap = true;
+            break;
+        }
+    }
+
+    if !has_ap {
+        ONLINE_CORES.store(1, Ordering::Release);
+        return 1;
+    }
+
+    if (kernel_cr3 >> 32) != 0 {
+        crate::kprintln!(
+            "[SMP] WARNING: kernel CR3={:#x} exceeds 32-bit physical range; skipping AP wake.",
+            kernel_cr3
+        );
+        return 1;
+    }
+
+    if !ensure_ap_trampoline_identity_mapped(AP_TRAMPOLINE_PHYS) {
+        crate::kprintln!(
+            "[SMP] WARNING: failed to identity-map AP trampoline page {:#x}; skipping AP wake.",
+            AP_TRAMPOLINE_PHYS
+        );
+        return 1;
+    }
+
+    let hhdm = crate::mm::frame::hhdm_offset();
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        let src_start = core::ptr::addr_of!(ap_sipi_trampoline_start) as *const u8;
+        let src_end = core::ptr::addr_of!(ap_sipi_trampoline_end) as *const u8;
+        let blob_len = (src_end as usize).saturating_sub(src_start as usize);
+        if blob_len == 0 || blob_len > AP_TRAMPOLINE_MAX_BYTES {
+            crate::kprintln!(
+                "[SMP] WARNING: AP trampoline blob size {} invalid; skipping AP wake.",
+                blob_len
+            );
+            return 1;
+        }
+        let dst_page = (hhdm + AP_TRAMPOLINE_PHYS) as *mut u8;
+        core::ptr::write_bytes(dst_page, 0, 4096);
+        core::ptr::copy_nonoverlapping(src_start, dst_page, blob_len);
+    }
+
+    let mailbox = unsafe { &mut *((hhdm + AP_MAILBOX_PHYS) as *mut ApLowMailbox) };
     let mut ap_expected = 0u32;
+
     for (idx, core_slot) in cores.iter().take(count).enumerate() {
         if !core_slot.is_present() {
             continue;
@@ -644,11 +972,12 @@ pub fn init_smp_cores(handoff: Option<&AbantoBootHandoff>) -> u32 {
         }
 
         let (rsp0_top, ist1_top) = static_ap_stacks(idx);
-        unsafe {
+        let slot_ptr_val = unsafe {
             let cpu = core::ptr::addr_of_mut!(CPU_LOCALS[idx]);
             (*cpu).rsp0_top = rsp0_top;
             (*cpu).df_ist_top = ist1_top;
             (*cpu).syscall_scratch.kernel_rsp = rsp0_top;
+            (*cpu).online.store(false, Ordering::Release);
 
             let boot_slot = core::ptr::addr_of_mut!(AP_BOOT_SLOTS[idx]);
             (*boot_slot).target_cr3 = kernel_cr3;
@@ -657,21 +986,46 @@ pub fn init_smp_cores(handoff: Option<&AbantoBootHandoff>) -> u32 {
             (*boot_slot).core_index = idx as u32;
             (*boot_slot).lapic_id = core_slot.lapic_id;
             (*boot_slot).go_signal.store(true, Ordering::Release);
+            boot_slot as u64
+        };
+
+        mailbox.target_cr3 = kernel_cr3;
+        mailbox.rust_trampoline_va = ap_trampoline_entry as *const () as u64;
+        mailbox.slot_ptr = slot_ptr_val;
+        mailbox.stack_top = rsp0_top;
+        mailbox.stage.store(0, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+
+        ap_expected += 1;
+        crate::kprintln!(
+            "[SMP] Waking AP #{} (apic_id={})...",
+            idx,
+            core_slot.lapic_id
+        );
+
+        // Dispatch INIT-SIPI-SIPI sequence targeting AP's hardware LAPIC ID at vector 0x08 (0x8000).
+        crate::arch::apic::send_init_sipi(core_slot.lapic_id, AP_SIPI_PAGE);
+
+        let mut ap_online = false;
+        for _ in 0..2_000_000 {
+            if unsafe { CPU_LOCALS[idx].online.load(Ordering::Acquire) } {
+                ap_online = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
 
-        // Dispatch INIT-SIPI-SIPI sequence targeting AP's hardware LAPIC ID.
-        crate::arch::apic::send_init_sipi(core_slot.lapic_id, 0x08);
-        ap_expected += 1;
+        if !ap_online {
+            crate::kprintln!(
+                "[SMP] WARNING: AP #{} (apic_id={}) timeout (stage={})!",
+                idx,
+                core_slot.lapic_id,
+                mailbox.stage.load(Ordering::Acquire)
+            );
+        }
     }
 
     let target_online = 1 + ap_expected;
-    for _ in 0..4_000_000 {
-        if ONLINE_CORES.load(Ordering::Acquire) >= target_online {
-            break;
-        }
-        core::hint::spin_loop();
-    }
-
     let online = ONLINE_CORES.load(Ordering::Acquire);
     if online >= TARGET_SMP_CORES as u32 {
         crate::kprintln!(

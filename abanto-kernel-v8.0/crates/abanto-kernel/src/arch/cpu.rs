@@ -30,12 +30,21 @@ pub unsafe fn ensure_cpu_control_regs_on_core() {
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         enable_sse_cr0_cr4();
+        let max_std = core::arch::x86_64::__cpuid(0x0000_0000).eax;
         let leaf1 = core::arch::x86_64::__cpuid(0x0000_0001);
         let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
+        let has_fsgsbase = if max_std >= 7 {
+            (core::arch::x86_64::__cpuid_count(0x0000_0007, 0).ebx & 1) != 0
+        } else {
+            false
+        };
 
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        let mut required = CR4_PAE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_FSGSBASE;
+        let mut required = CR4_PAE | CR4_PGE | CR4_OSFXSR | CR4_OSXMMEXCPT;
+        if has_fsgsbase {
+            required |= CR4_FSGSBASE;
+        }
         if has_xsave {
             required |= CR4_OSXSAVE;
         }

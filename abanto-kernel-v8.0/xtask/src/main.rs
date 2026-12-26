@@ -65,6 +65,7 @@ const ADM_ID_USB_XHCI_HID: u16 = 214;
 const ADM_ID_HYBRID_INPUT: u16 = 215;
 const ADM_ID_ASUTRA_GPU: u16 = 217;
 const ADM_ID_NVME: u16 = 218;
+const ADM_ID_DISK_SETUP: u16 = 0; // Auto-ID dynamically assigned by kernel/abanto-sdk
 const AEP_ID_CHROME: u16 = 203;
 const AEP_ID_KEYBOARD: u16 = 204;
 
@@ -687,6 +688,28 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         );
     }
 
+    if !incremental || !build_dir.join("disk_setup.adm").exists() {
+        let ds_ld = root.join("crates/driver-disk-setup/driver-adm.ld");
+        let ds_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            ds_ld.display()
+        );
+        let ds_elf = cargo_build_crate(
+            root,
+            "driver-disk-setup",
+            "x86_64-unknown-none",
+            opts.release,
+            &ds_flags,
+        );
+        pack_adm_legacy_file(
+            &ds_elf,
+            &build_dir.join("disk_setup.adm"),
+            ADM_ID_DISK_SETUP,
+            0xFFFF,
+            0x0003,
+        );
+    }
+
     // Preserve persistent 16 MiB NVMe backing image across reboots (create only if absent).
     let nvme_persist_img = build_dir.join("nvme_persist.img");
     if !nvme_persist_img.exists() {
@@ -706,12 +729,14 @@ fn run_build(root: &Path, opts: &BuildOptions) {
     let adm_abantofs_bytes = fs::read(build_dir.join("abantofs.adm")).expect("read abantofs.adm");
     let adm_abantofs_v25_bytes = fs::read(build_dir.join("abantofs_v25.adm")).expect("read abantofs_v25.adm");
     let adm_ata_ahci_bytes = fs::read(build_dir.join("ata_ahci.adm")).expect("read ata_ahci.adm");
+    let adm_nvme_bytes = fs::read(build_dir.join("nvme.adm")).expect("read nvme.adm");
     let adm_acpi_power_bytes = fs::read(build_dir.join("acpi_power.adm")).expect("read acpi_power.adm");
     let adm_netstack_bytes = fs::read(build_dir.join("netstack.adm")).expect("read netstack.adm");
     let adm_ps2_mouse_bytes = fs::read(build_dir.join("ps2_mouse.adm")).expect("read ps2_mouse.adm");
     let adm_usb_hid_bytes = fs::read(build_dir.join("usb_xhci_hid.adm")).expect("read usb_xhci_hid.adm");
     let adm_hybrid_input_bytes = fs::read(build_dir.join("hybrid_input.adm")).expect("read hybrid_input.adm");
     let adm_asutra_gpu_bytes = fs::read(build_dir.join("asutra_gpu.adm")).expect("read asutra_gpu.adm");
+    let adm_disk_setup_bytes = fs::read(build_dir.join("disk_setup.adm")).expect("read disk_setup.adm");
     let aep_chrome_bytes = fs::read(build_dir.join("chrome.aep")).expect("read chrome.aep");
     let aep_keyboard_bytes = fs::read(build_dir.join("keyboard.aep")).expect("read keyboard.aep");
     let bios_elf = fs::read(build_dir.join("abanto-bios-boot.elf")).expect("read abanto-bios-boot.elf");
@@ -720,6 +745,7 @@ fn run_build(root: &Path, opts: &BuildOptions) {
 
     let (mbr_code, stage2_bin) = extract_bios_segments(&bios_elf);
     let img_path = build_dir.join("abanto.img");
+    let real_pc_img_path = build_dir.join("abanto-real-pc.img");
 
     assemble_hybrid_disk_image(
         &img_path,
@@ -737,12 +763,42 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         &adm_abantofs_bytes,
         &adm_abantofs_v25_bytes,
         &adm_ata_ahci_bytes,
+        &adm_nvme_bytes,
         &adm_acpi_power_bytes,
         &adm_netstack_bytes,
         &adm_ps2_mouse_bytes,
         &adm_usb_hid_bytes,
         &adm_hybrid_input_bytes,
         &adm_asutra_gpu_bytes,
+        &adm_disk_setup_bytes,
+        &aep_chrome_bytes,
+        &aep_keyboard_bytes,
+    );
+
+    assemble_real_pc_usb_image(
+        &real_pc_img_path,
+        &mbr_code,
+        &stage2_bin,
+        &uefi_bytes,
+        &limine_conf,
+        &kernel_bytes,
+        &os_bytes,
+        &gui_bytes,
+        &adm_v1_bytes,
+        &adm_v2_bytes,
+        &aep_video_bytes,
+        &aep_firefox_bytes,
+        &adm_abantofs_bytes,
+        &adm_abantofs_v25_bytes,
+        &adm_ata_ahci_bytes,
+        &adm_nvme_bytes,
+        &adm_acpi_power_bytes,
+        &adm_netstack_bytes,
+        &adm_ps2_mouse_bytes,
+        &adm_usb_hid_bytes,
+        &adm_hybrid_input_bytes,
+        &adm_asutra_gpu_bytes,
+        &adm_disk_setup_bytes,
         &aep_chrome_bytes,
         &aep_keyboard_bytes,
     );
@@ -755,12 +811,14 @@ fn run_build(root: &Path, opts: &BuildOptions) {
          - build/abantofs.adm      ({} bytes, magic=ADM8, id=200, fnv64={:#018x})\n  \
          - build/abantofs_v25.adm  ({} bytes, magic=ADM8, id=200, fnv64={:#018x})\n  \
          - build/ata_ahci.adm      ({} bytes, magic=ADM8, id=210, fnv64={:#018x})\n  \
+         - build/nvme.adm          ({} bytes, magic=ADM8, id=218, fnv64={:#018x})\n  \
          - build/acpi_power.adm    ({} bytes, magic=ADM8, id=211, fnv64={:#018x})\n  \
          - build/netstack.adm      ({} bytes, magic=ADM8, id=212, fnv64={:#018x})\n  \
          - build/ps2_mouse.adm     ({} bytes, magic=ADM8, id=213, fnv64={:#018x})\n  \
          - build/usb_xhci_hid.adm  ({} bytes, magic=ADM8, id=214, fnv64={:#018x})\n  \
          - build/hybrid_input.adm  ({} bytes, magic=ADM8, id=215, fnv64={:#018x})\n  \
          - build/asutra_gpu.adm    ({} bytes, magic=ADM8, id=217, fnv64={:#018x})\n  \
+         - build/disk_setup.adm    ({} bytes, magic=ADM8, id=0(Auto), fnv64={:#018x})\n  \
          - build/audio.adm         ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/audio_v2.adm      ({} bytes, magic=ADM8, fnv64={:#018x})\n  \
          - build/videoplayer.aep   ({} bytes, magic=AEP8, fnv64={:#018x})\n  \
@@ -768,7 +826,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
          - build/chrome.aep        ({} bytes, magic=AEP8, id=203, fnv64={:#018x})\n  \
          - build/keyboard.aep      ({} bytes, magic=AEP8, id=204, fnv64={:#018x})\n  \
          - build/BOOTX64.EFI       ({} bytes)\n  \
-         - build/abanto.img        ({} MiB Dual-GPT: Part1=ABANTO-ESP FAT32, Part2=ABANTO-AFS24)",
+         - build/abanto.img        ({} MiB Dual-GPT: Part1=ABANTO-ESP FAT32, Part2=ABANTO-AFS24)\n  \
+         - build/abanto-real-pc.img (68 MiB Standalone Bare-Metal Real-PC USB Boot Image: UEFI+BIOS GPT)",
         kernel_bytes.len(),
         read_u64_le(&kernel_bytes, 24),
         os_bytes.len(),
@@ -781,6 +840,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&adm_abantofs_v25_bytes, 24),
         adm_ata_ahci_bytes.len(),
         read_u64_le(&adm_ata_ahci_bytes, 24),
+        adm_nvme_bytes.len(),
+        read_u64_le(&adm_nvme_bytes, 24),
         adm_acpi_power_bytes.len(),
         read_u64_le(&adm_acpi_power_bytes, 24),
         adm_netstack_bytes.len(),
@@ -793,6 +854,8 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         read_u64_le(&adm_hybrid_input_bytes, 24),
         adm_asutra_gpu_bytes.len(),
         read_u64_le(&adm_asutra_gpu_bytes, 24),
+        adm_disk_setup_bytes.len(),
+        read_u64_le(&adm_disk_setup_bytes, 24),
         adm_v1_bytes.len(),
         read_u64_le(&adm_v1_bytes, 24),
         adm_v2_bytes.len(),
@@ -2516,6 +2579,217 @@ fn format_afs24_partition(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn populate_esp_fat32(
+    disk: &mut [u8],
+    uefi_bytes: &[u8],
+    limine_conf: &[u8],
+    kernel_bytes: &[u8],
+    os_bytes: &[u8],
+    gui_bytes: &[u8],
+    adm_v1_bytes: &[u8],
+    adm_v2_bytes: &[u8],
+    aep_video_bytes: &[u8],
+    aep_firefox_bytes: &[u8],
+    adm_abantofs_bytes: &[u8],
+    adm_abantofs_v25_bytes: &[u8],
+    adm_ata_ahci_bytes: &[u8],
+    adm_nvme_bytes: &[u8],
+    adm_acpi_power_bytes: &[u8],
+    adm_netstack_bytes: &[u8],
+    adm_ps2_mouse_bytes: &[u8],
+    adm_usb_hid_bytes: &[u8],
+    adm_hybrid_input_bytes: &[u8],
+    adm_asutra_gpu_bytes: &[u8],
+    adm_disk_setup_bytes: &[u8],
+    aep_chrome_bytes: &[u8],
+    aep_keyboard_bytes: &[u8],
+) -> [u64; 20] {
+    let mut fat = Fat32Builder::new(disk);
+    fat.format_headers();
+
+    let root_c = fat.alloc_clusters(1);
+    let efi_c = fat.alloc_clusters(1);
+    let efi_boot_c = fat.alloc_clusters(1);
+    let boot_c = fat.alloc_clusters(1);
+    let samples_c = fat.alloc_clusters(1);
+    let updates_c = fat.alloc_clusters(1);
+    let system_c = fat.alloc_clusters(1);
+    let drivers_c = fat.alloc_clusters(1);
+    let apps_c = fat.alloc_clusters(1);
+
+    let (bootx64_c, _) = fat.write_file(uefi_bytes);
+    let (lim_c, _) = fat.write_file(limine_conf);
+    let (akb_c, akb_lba) = fat.write_file(kernel_bytes);
+    let (aos_c, aos_lba) = fat.write_file(os_bytes);
+    let (aui_c, aui_lba) = fat.write_file(gui_bytes);
+    let (adm1_c, adm1_lba) = fat.write_file(adm_v1_bytes);
+    let (adm2_c, adm2_lba) = fat.write_file(adm_v2_bytes);
+    let (vid_c, vid_lba) = fat.write_file(aep_video_bytes);
+    let (ff_c, ff_lba) = fat.write_file(aep_firefox_bytes);
+    let (afs1_c, afs1_lba) = fat.write_file(adm_abantofs_bytes);
+    let (afs2_c, afs2_lba) = fat.write_file(adm_abantofs_v25_bytes);
+    let (ata_c, ata_lba) = fat.write_file(adm_ata_ahci_bytes);
+    let (nvme_c, nvme_lba) = fat.write_file(adm_nvme_bytes);
+    let (pwr_c, pwr_lba) = fat.write_file(adm_acpi_power_bytes);
+    let (net_c, net_lba) = fat.write_file(adm_netstack_bytes);
+    let (ps2_c, ps2_lba) = fat.write_file(adm_ps2_mouse_bytes);
+    let (hid_c, hid_lba) = fat.write_file(adm_usb_hid_bytes);
+    let (hyb_c, hyb_lba) = fat.write_file(adm_hybrid_input_bytes);
+    let (gpu_c, gpu_lba) = fat.write_file(adm_asutra_gpu_bytes);
+    let (ds_c, ds_lba) = fat.write_file(adm_disk_setup_bytes);
+    let (chr_c, chr_lba) = fat.write_file(aep_chrome_bytes);
+    let (kb_c, kb_lba) = fat.write_file(aep_keyboard_bytes);
+
+    fat.write_dir_entries(
+        root_c,
+        &[
+            FatDirItem { name: "EFI".into(), sfn_idx: 1, is_dir: true, cluster: efi_c, size: 0 },
+            FatDirItem { name: "boot".into(), sfn_idx: 2, is_dir: true, cluster: boot_c, size: 0 },
+            FatDirItem { name: "samples".into(), sfn_idx: 3, is_dir: true, cluster: samples_c, size: 0 },
+            FatDirItem { name: "updates".into(), sfn_idx: 4, is_dir: true, cluster: updates_c, size: 0 },
+            FatDirItem { name: "system".into(), sfn_idx: 5, is_dir: true, cluster: system_c, size: 0 },
+            FatDirItem { name: "apps".into(), sfn_idx: 6, is_dir: true, cluster: apps_c, size: 0 },
+            FatDirItem { name: "limine.conf".into(), sfn_idx: 7, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        efi_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: efi_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "BOOT".into(), sfn_idx: 1, is_dir: true, cluster: efi_boot_c, size: 0 },
+        ],
+    );
+    fat.write_dir_entries(
+        efi_boot_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: efi_boot_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: efi_c, size: 0 },
+            FatDirItem { name: "BOOTX64.EFI".into(), sfn_idx: 1, is_dir: false, cluster: bootx64_c, size: uefi_bytes.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        boot_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: boot_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "abanto-kernel.akb".into(), sfn_idx: 1, is_dir: false, cluster: akb_c, size: kernel_bytes.len() as u32 },
+            FatDirItem { name: "abanto-os.aos".into(), sfn_idx: 2, is_dir: false, cluster: aos_c, size: os_bytes.len() as u32 },
+            FatDirItem { name: "asutra-gui.aui".into(), sfn_idx: 3, is_dir: false, cluster: aui_c, size: gui_bytes.len() as u32 },
+            FatDirItem { name: "limine.conf".into(), sfn_idx: 4, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        samples_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: samples_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "audio.adm".into(), sfn_idx: 1, is_dir: false, cluster: adm1_c, size: adm_v1_bytes.len() as u32 },
+            FatDirItem { name: "audio_v2.adm".into(), sfn_idx: 2, is_dir: false, cluster: adm2_c, size: adm_v2_bytes.len() as u32 },
+            FatDirItem { name: "videoplayer.aep".into(), sfn_idx: 3, is_dir: false, cluster: vid_c, size: aep_video_bytes.len() as u32 },
+            FatDirItem { name: "firefox.aep".into(), sfn_idx: 4, is_dir: false, cluster: ff_c, size: aep_firefox_bytes.len() as u32 },
+            FatDirItem { name: "abantofs.adm".into(), sfn_idx: 5, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
+            FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 6, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
+            FatDirItem { name: "nvme.adm".into(), sfn_idx: 7, is_dir: false, cluster: nvme_c, size: adm_nvme_bytes.len() as u32 },
+            FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 8, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
+            FatDirItem { name: "netstack.adm".into(), sfn_idx: 9, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
+            FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 10, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
+            FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 11, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
+            FatDirItem { name: "chrome.aep".into(), sfn_idx: 12, is_dir: false, cluster: chr_c, size: aep_chrome_bytes.len() as u32 },
+            FatDirItem { name: "keyboard.aep".into(), sfn_idx: 13, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
+            FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 14, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+            FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 15, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+            FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 16, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        updates_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: updates_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "abantofs_v25.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs2_c, size: adm_abantofs_v25_bytes.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        system_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+            FatDirItem { name: "drivers".into(), sfn_idx: 1, is_dir: true, cluster: drivers_c, size: 0 },
+        ],
+    );
+    fat.write_dir_entries(
+        drivers_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: drivers_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
+            FatDirItem { name: "abantofs.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
+            FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 2, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
+            FatDirItem { name: "nvme.adm".into(), sfn_idx: 3, is_dir: false, cluster: nvme_c, size: adm_nvme_bytes.len() as u32 },
+            FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 4, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
+            FatDirItem { name: "netstack.adm".into(), sfn_idx: 5, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
+            FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 6, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
+            FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 7, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
+            FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 8, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
+            FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 9, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
+            FatDirItem { name: "disk_setup.adm".into(), sfn_idx: 10, is_dir: false, cluster: ds_c, size: adm_disk_setup_bytes.len() as u32 },
+        ],
+    );
+    fat.write_dir_entries(
+        apps_c,
+        &[
+            FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: apps_c, size: 0 },
+            FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
+        ],
+    );
+
+    let fsi_off = (ESP_START_LBA + 1) * SECTOR_SIZE + 492;
+    fat.disk[fsi_off..fsi_off + 4].copy_from_slice(&fat.next_cluster.to_le_bytes());
+
+    [
+        akb_lba as u64,
+        aos_lba as u64,
+        aui_lba as u64,
+        adm1_lba as u64,
+        adm2_lba as u64,
+        vid_lba as u64,
+        ff_lba as u64,
+        afs1_lba as u64,
+        afs2_lba as u64,
+        ata_lba as u64,
+        net_lba as u64,
+        gpu_lba as u64,
+        pwr_lba as u64,
+        ps2_lba as u64,
+        hid_lba as u64,
+        hyb_lba as u64,
+        nvme_lba as u64,
+        ds_lba as u64,
+        chr_lba as u64,
+        kb_lba as u64,
+    ]
+}
+
+fn write_boot_manifest_and_stage2(
+    disk: &mut [u8],
+    stage2_bin: &[u8],
+    lbas: &[u64; 20],
+    sizes: &[usize; 20],
+) {
+    let stage2_sectors = ((stage2_bin.len() + 511) / 512) as u32;
+    let m_off = MANIFEST_LBA * SECTOR_SIZE;
+    disk[m_off..m_off + 8].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
+    disk[m_off + 8..m_off + 12].copy_from_slice(&stage2_sectors.to_le_bytes());
+    for i in 0..20 {
+        let entry_off = m_off + 16 + i * 16;
+        disk[entry_off..entry_off + 8].copy_from_slice(&lbas[i].to_le_bytes());
+        disk[entry_off + 8..entry_off + 16].copy_from_slice(&(sizes[i] as u64).to_le_bytes());
+    }
+    let s2_off = STAGE2_LBA * SECTOR_SIZE;
+    disk[s2_off..s2_off + stage2_bin.len()].copy_from_slice(stage2_bin);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_hybrid_disk_image(
     img_path: &Path,
     mbr_code: &[u8],
@@ -2532,183 +2806,45 @@ fn assemble_hybrid_disk_image(
     adm_abantofs_bytes: &[u8],
     adm_abantofs_v25_bytes: &[u8],
     adm_ata_ahci_bytes: &[u8],
+    adm_nvme_bytes: &[u8],
     adm_acpi_power_bytes: &[u8],
     adm_netstack_bytes: &[u8],
     adm_ps2_mouse_bytes: &[u8],
     adm_usb_hid_bytes: &[u8],
     adm_hybrid_input_bytes: &[u8],
     adm_asutra_gpu_bytes: &[u8],
+    adm_disk_setup_bytes: &[u8],
     aep_chrome_bytes: &[u8],
     aep_keyboard_bytes: &[u8],
 ) {
     let mut disk = vec![0u8; DISK_SIZE_BYTES];
 
     // 1. Format FAT32 ESP (Partition 1: LBA 2048..=133119)
-    let (
-        kernel_lba,
-        os_lba,
-        gui_lba,
-        adm_v1_lba,
-        adm_v2_lba,
-        aep_video_lba,
-        aep_firefox_lba,
-        adm_abantofs_lba,
-        adm_abantofs_v25_lba,
-        adm_ata_ahci_lba,
-        adm_netstack_lba,
-        adm_asutra_gpu_lba,
-    ) = {
-        let mut fat = Fat32Builder::new(&mut disk);
-        fat.format_headers();
-
-        let root_c = fat.alloc_clusters(1);
-        let efi_c = fat.alloc_clusters(1);
-        let efi_boot_c = fat.alloc_clusters(1);
-        let boot_c = fat.alloc_clusters(1);
-        let samples_c = fat.alloc_clusters(1);
-        let updates_c = fat.alloc_clusters(1);
-        let system_c = fat.alloc_clusters(1);
-        let drivers_c = fat.alloc_clusters(1);
-        let apps_c = fat.alloc_clusters(1);
-
-        let (bootx64_c, _) = fat.write_file(uefi_bytes);
-        let (lim_c, _) = fat.write_file(limine_conf);
-        let (akb_c, akb_lba) = fat.write_file(kernel_bytes);
-        let (aos_c, aos_lba) = fat.write_file(os_bytes);
-        let (aui_c, aui_lba) = fat.write_file(gui_bytes);
-        let (adm1_c, adm1_lba) = fat.write_file(adm_v1_bytes);
-        let (adm2_c, adm2_lba) = fat.write_file(adm_v2_bytes);
-        let (vid_c, vid_lba) = fat.write_file(aep_video_bytes);
-        let (ff_c, ff_lba) = fat.write_file(aep_firefox_bytes);
-        let (afs1_c, afs1_lba) = fat.write_file(adm_abantofs_bytes);
-        let (afs2_c, afs2_lba) = fat.write_file(adm_abantofs_v25_bytes);
-        let (ata_c, ata_lba) = fat.write_file(adm_ata_ahci_bytes);
-        let (pwr_c, _) = fat.write_file(adm_acpi_power_bytes);
-        let (net_c, net_lba) = fat.write_file(adm_netstack_bytes);
-        let (ps2_c, _) = fat.write_file(adm_ps2_mouse_bytes);
-        let (hid_c, _) = fat.write_file(adm_usb_hid_bytes);
-        let (hyb_c, _) = fat.write_file(adm_hybrid_input_bytes);
-        let (gpu_c, gpu_lba) = fat.write_file(adm_asutra_gpu_bytes);
-        let (chr_c, _) = fat.write_file(aep_chrome_bytes);
-        let (kb_c, _) = fat.write_file(aep_keyboard_bytes);
-
-        fat.write_dir_entries(
-            root_c,
-            &[
-                FatDirItem { name: "EFI".into(), sfn_idx: 1, is_dir: true, cluster: efi_c, size: 0 },
-                FatDirItem { name: "boot".into(), sfn_idx: 2, is_dir: true, cluster: boot_c, size: 0 },
-                FatDirItem { name: "samples".into(), sfn_idx: 3, is_dir: true, cluster: samples_c, size: 0 },
-                FatDirItem { name: "updates".into(), sfn_idx: 4, is_dir: true, cluster: updates_c, size: 0 },
-                FatDirItem { name: "system".into(), sfn_idx: 5, is_dir: true, cluster: system_c, size: 0 },
-                FatDirItem { name: "apps".into(), sfn_idx: 6, is_dir: true, cluster: apps_c, size: 0 },
-                FatDirItem { name: "limine.conf".into(), sfn_idx: 7, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            efi_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: efi_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "BOOT".into(), sfn_idx: 1, is_dir: true, cluster: efi_boot_c, size: 0 },
-            ],
-        );
-        fat.write_dir_entries(
-            efi_boot_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: efi_boot_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: efi_c, size: 0 },
-                FatDirItem { name: "BOOTX64.EFI".into(), sfn_idx: 1, is_dir: false, cluster: bootx64_c, size: uefi_bytes.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            boot_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: boot_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "abanto-kernel.akb".into(), sfn_idx: 1, is_dir: false, cluster: akb_c, size: kernel_bytes.len() as u32 },
-                FatDirItem { name: "abanto-os.aos".into(), sfn_idx: 2, is_dir: false, cluster: aos_c, size: os_bytes.len() as u32 },
-                FatDirItem { name: "asutra-gui.aui".into(), sfn_idx: 3, is_dir: false, cluster: aui_c, size: gui_bytes.len() as u32 },
-                FatDirItem { name: "limine.conf".into(), sfn_idx: 4, is_dir: false, cluster: lim_c, size: limine_conf.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            samples_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: samples_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "audio.adm".into(), sfn_idx: 1, is_dir: false, cluster: adm1_c, size: adm_v1_bytes.len() as u32 },
-                FatDirItem { name: "audio_v2.adm".into(), sfn_idx: 2, is_dir: false, cluster: adm2_c, size: adm_v2_bytes.len() as u32 },
-                FatDirItem { name: "videoplayer.aep".into(), sfn_idx: 3, is_dir: false, cluster: vid_c, size: aep_video_bytes.len() as u32 },
-                FatDirItem { name: "firefox.aep".into(), sfn_idx: 4, is_dir: false, cluster: ff_c, size: aep_firefox_bytes.len() as u32 },
-                FatDirItem { name: "abantofs.adm".into(), sfn_idx: 5, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
-                FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 6, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
-                FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 7, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
-                FatDirItem { name: "netstack.adm".into(), sfn_idx: 8, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
-                FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 9, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
-                FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 10, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
-                FatDirItem { name: "chrome.aep".into(), sfn_idx: 11, is_dir: false, cluster: chr_c, size: aep_chrome_bytes.len() as u32 },
-                FatDirItem { name: "keyboard.aep".into(), sfn_idx: 12, is_dir: false, cluster: kb_c, size: aep_keyboard_bytes.len() as u32 },
-                FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 13, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
-                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 14, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            updates_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: updates_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "abantofs_v25.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs2_c, size: adm_abantofs_v25_bytes.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            system_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-                FatDirItem { name: "drivers".into(), sfn_idx: 1, is_dir: true, cluster: drivers_c, size: 0 },
-            ],
-        );
-        fat.write_dir_entries(
-            drivers_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: drivers_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: system_c, size: 0 },
-                FatDirItem { name: "abantofs.adm".into(), sfn_idx: 1, is_dir: false, cluster: afs1_c, size: adm_abantofs_bytes.len() as u32 },
-                FatDirItem { name: "ata_ahci.adm".into(), sfn_idx: 2, is_dir: false, cluster: ata_c, size: adm_ata_ahci_bytes.len() as u32 },
-                FatDirItem { name: "acpi_power.adm".into(), sfn_idx: 3, is_dir: false, cluster: pwr_c, size: adm_acpi_power_bytes.len() as u32 },
-                FatDirItem { name: "netstack.adm".into(), sfn_idx: 4, is_dir: false, cluster: net_c, size: adm_netstack_bytes.len() as u32 },
-                FatDirItem { name: "ps2_mouse.adm".into(), sfn_idx: 5, is_dir: false, cluster: ps2_c, size: adm_ps2_mouse_bytes.len() as u32 },
-                FatDirItem { name: "usb_xhci_hid.adm".into(), sfn_idx: 6, is_dir: false, cluster: hid_c, size: adm_usb_hid_bytes.len() as u32 },
-                FatDirItem { name: "hybrid_input.adm".into(), sfn_idx: 7, is_dir: false, cluster: hyb_c, size: adm_hybrid_input_bytes.len() as u32 },
-                FatDirItem { name: "asutra_gpu.adm".into(), sfn_idx: 8, is_dir: false, cluster: gpu_c, size: adm_asutra_gpu_bytes.len() as u32 },
-            ],
-        );
-        fat.write_dir_entries(
-            apps_c,
-            &[
-                FatDirItem { name: ".".into(), sfn_idx: 0, is_dir: true, cluster: apps_c, size: 0 },
-                FatDirItem { name: "..".into(), sfn_idx: 0, is_dir: true, cluster: root_c, size: 0 },
-            ],
-        );
-
-        let fsi_off = (ESP_START_LBA + 1) * SECTOR_SIZE + 492;
-        fat.disk[fsi_off..fsi_off + 4].copy_from_slice(&fat.next_cluster.to_le_bytes());
-
-        (
-            akb_lba as u64,
-            aos_lba as u64,
-            aui_lba as u64,
-            adm1_lba as u64,
-            adm2_lba as u64,
-            vid_lba as u64,
-            ff_lba as u64,
-            afs1_lba as u64,
-            afs2_lba as u64,
-            ata_lba as u64,
-            net_lba as u64,
-            gpu_lba as u64,
-        )
-    };
+    let lbas = populate_esp_fat32(
+        &mut disk,
+        uefi_bytes,
+        limine_conf,
+        kernel_bytes,
+        os_bytes,
+        gui_bytes,
+        adm_v1_bytes,
+        adm_v2_bytes,
+        aep_video_bytes,
+        aep_firefox_bytes,
+        adm_abantofs_bytes,
+        adm_abantofs_v25_bytes,
+        adm_ata_ahci_bytes,
+        adm_nvme_bytes,
+        adm_acpi_power_bytes,
+        adm_netstack_bytes,
+        adm_ps2_mouse_bytes,
+        adm_usb_hid_bytes,
+        adm_hybrid_input_bytes,
+        adm_asutra_gpu_bytes,
+        adm_disk_setup_bytes,
+        aep_chrome_bytes,
+        aep_keyboard_bytes,
+    );
 
     // 2. Format GPT Partition 2 (`ABANTO-AFS24`, AbantoFS v24, LBA 133120..=393182)
     format_afs24_partition(
@@ -2722,22 +2858,26 @@ fn assemble_hybrid_disk_image(
             ("/samples/firefox.aep", aep_firefox_bytes),
             ("/samples/abantofs.adm", adm_abantofs_bytes),
             ("/samples/ata_ahci.adm", adm_ata_ahci_bytes),
+            ("/samples/nvme.adm", adm_nvme_bytes),
             ("/samples/acpi_power.adm", adm_acpi_power_bytes),
             ("/samples/netstack.adm", adm_netstack_bytes),
             ("/samples/ps2_mouse.adm", adm_ps2_mouse_bytes),
             ("/samples/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/samples/hybrid_input.adm", adm_hybrid_input_bytes),
             ("/samples/asutra_gpu.adm", adm_asutra_gpu_bytes),
+            ("/samples/disk_setup.adm", adm_disk_setup_bytes),
             ("/samples/chrome.aep", aep_chrome_bytes),
             ("/samples/keyboard.aep", aep_keyboard_bytes),
             ("/system/drivers/abantofs.adm", adm_abantofs_bytes),
             ("/system/drivers/ata_ahci.adm", adm_ata_ahci_bytes),
+            ("/system/drivers/nvme.adm", adm_nvme_bytes),
             ("/system/drivers/acpi_power.adm", adm_acpi_power_bytes),
             ("/system/drivers/netstack.adm", adm_netstack_bytes),
             ("/system/drivers/ps2_mouse.adm", adm_ps2_mouse_bytes),
             ("/system/drivers/usb_xhci_hid.adm", adm_usb_hid_bytes),
             ("/system/drivers/hybrid_input.adm", adm_hybrid_input_bytes),
             ("/system/drivers/asutra_gpu.adm", adm_asutra_gpu_bytes),
+            ("/system/drivers/disk_setup.adm", adm_disk_setup_bytes),
             ("/updates/abantofs_v25.adm", adm_abantofs_v25_bytes),
         ],
     );
@@ -2756,37 +2896,29 @@ fn assemble_hybrid_disk_image(
     disk[511] = 0xAA;
 
     // 4. Write Abanto Boot Manifest at LBA 34 and Stage-2 Binary at LBA 35+
-    let stage2_sectors = ((stage2_bin.len() + 511) / 512) as u32;
-    let m_off = MANIFEST_LBA * SECTOR_SIZE;
-    disk[m_off..m_off + 8].copy_from_slice(&MANIFEST_MAGIC.to_le_bytes());
-    disk[m_off + 8..m_off + 12].copy_from_slice(&stage2_sectors.to_le_bytes());
-    disk[m_off + 16..m_off + 24].copy_from_slice(&kernel_lba.to_le_bytes());
-    disk[m_off + 24..m_off + 32].copy_from_slice(&(kernel_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 32..m_off + 40].copy_from_slice(&os_lba.to_le_bytes());
-    disk[m_off + 40..m_off + 48].copy_from_slice(&(os_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 48..m_off + 56].copy_from_slice(&gui_lba.to_le_bytes());
-    disk[m_off + 56..m_off + 64].copy_from_slice(&(gui_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 64..m_off + 72].copy_from_slice(&adm_v1_lba.to_le_bytes());
-    disk[m_off + 72..m_off + 80].copy_from_slice(&(adm_v1_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 80..m_off + 88].copy_from_slice(&adm_v2_lba.to_le_bytes());
-    disk[m_off + 88..m_off + 96].copy_from_slice(&(adm_v2_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 96..m_off + 104].copy_from_slice(&aep_video_lba.to_le_bytes());
-    disk[m_off + 104..m_off + 112].copy_from_slice(&(aep_video_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 112..m_off + 120].copy_from_slice(&aep_firefox_lba.to_le_bytes());
-    disk[m_off + 120..m_off + 128].copy_from_slice(&(aep_firefox_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 128..m_off + 136].copy_from_slice(&adm_abantofs_lba.to_le_bytes());
-    disk[m_off + 136..m_off + 144].copy_from_slice(&(adm_abantofs_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 144..m_off + 152].copy_from_slice(&adm_abantofs_v25_lba.to_le_bytes());
-    disk[m_off + 152..m_off + 160].copy_from_slice(&(adm_abantofs_v25_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 160..m_off + 168].copy_from_slice(&adm_ata_ahci_lba.to_le_bytes());
-    disk[m_off + 168..m_off + 176].copy_from_slice(&(adm_ata_ahci_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 176..m_off + 184].copy_from_slice(&adm_netstack_lba.to_le_bytes());
-    disk[m_off + 184..m_off + 192].copy_from_slice(&(adm_netstack_bytes.len() as u64).to_le_bytes());
-    disk[m_off + 192..m_off + 200].copy_from_slice(&adm_asutra_gpu_lba.to_le_bytes());
-    disk[m_off + 200..m_off + 208].copy_from_slice(&(adm_asutra_gpu_bytes.len() as u64).to_le_bytes());
-
-    let s2_off = STAGE2_LBA * SECTOR_SIZE;
-    disk[s2_off..s2_off + stage2_bin.len()].copy_from_slice(stage2_bin);
+    let sizes = [
+        kernel_bytes.len(),
+        os_bytes.len(),
+        gui_bytes.len(),
+        adm_v1_bytes.len(),
+        adm_v2_bytes.len(),
+        aep_video_bytes.len(),
+        aep_firefox_bytes.len(),
+        adm_abantofs_bytes.len(),
+        adm_abantofs_v25_bytes.len(),
+        adm_ata_ahci_bytes.len(),
+        adm_netstack_bytes.len(),
+        adm_asutra_gpu_bytes.len(),
+        adm_acpi_power_bytes.len(),
+        adm_ps2_mouse_bytes.len(),
+        adm_usb_hid_bytes.len(),
+        adm_hybrid_input_bytes.len(),
+        adm_nvme_bytes.len(),
+        adm_disk_setup_bytes.len(),
+        aep_chrome_bytes.len(),
+        aep_keyboard_bytes.len(),
+    ];
+    write_boot_manifest_and_stage2(&mut disk, stage2_bin, &lbas, &sizes);
 
     // 5. Write Primary & Backup GPT Partition Entries (2 Partitions) and GPT Headers
     let mut part_array = vec![0u8; 128 * 128];
@@ -2862,4 +2994,160 @@ fn assemble_hybrid_disk_image(
     disk[(TOTAL_SECTORS - 1) * SECTOR_SIZE..TOTAL_SECTORS * SECTOR_SIZE].copy_from_slice(&bak_hdr);
 
     fs::write(img_path, &disk).expect("write build/abanto.img");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_real_pc_usb_image(
+    img_path: &Path,
+    mbr_code: &[u8],
+    stage2_bin: &[u8],
+    uefi_bytes: &[u8],
+    limine_conf: &[u8],
+    kernel_bytes: &[u8],
+    os_bytes: &[u8],
+    gui_bytes: &[u8],
+    adm_v1_bytes: &[u8],
+    adm_v2_bytes: &[u8],
+    aep_video_bytes: &[u8],
+    aep_firefox_bytes: &[u8],
+    adm_abantofs_bytes: &[u8],
+    adm_abantofs_v25_bytes: &[u8],
+    adm_ata_ahci_bytes: &[u8],
+    adm_nvme_bytes: &[u8],
+    adm_acpi_power_bytes: &[u8],
+    adm_netstack_bytes: &[u8],
+    adm_ps2_mouse_bytes: &[u8],
+    adm_usb_hid_bytes: &[u8],
+    adm_hybrid_input_bytes: &[u8],
+    adm_asutra_gpu_bytes: &[u8],
+    adm_disk_setup_bytes: &[u8],
+    aep_chrome_bytes: &[u8],
+    aep_keyboard_bytes: &[u8],
+) {
+    // Standalone 68 MiB Raw Bare-Metal Real-PC USB Boot Image:
+    // Protective MBR + Optional BIOS Stage-2 (LBAs 34..2047) + Primary GPT +
+    // Partition 1 (FAT32 ABANTO-ESP, LBA 2048..=133119) + Backup GPT.
+    const REAL_PC_DISK_BYTES: usize = 68 * 1024 * 1024;
+    const REAL_PC_TOTAL_SECTORS: usize = REAL_PC_DISK_BYTES / SECTOR_SIZE;
+    let last_usable_lba = (REAL_PC_TOTAL_SECTORS - BACKUP_GPT_SECTORS - 1) as u64;
+
+    let mut disk = vec![0u8; REAL_PC_DISK_BYTES];
+
+    let lbas = populate_esp_fat32(
+        &mut disk,
+        uefi_bytes,
+        limine_conf,
+        kernel_bytes,
+        os_bytes,
+        gui_bytes,
+        adm_v1_bytes,
+        adm_v2_bytes,
+        aep_video_bytes,
+        aep_firefox_bytes,
+        adm_abantofs_bytes,
+        adm_abantofs_v25_bytes,
+        adm_ata_ahci_bytes,
+        adm_nvme_bytes,
+        adm_acpi_power_bytes,
+        adm_netstack_bytes,
+        adm_ps2_mouse_bytes,
+        adm_usb_hid_bytes,
+        adm_hybrid_input_bytes,
+        adm_asutra_gpu_bytes,
+        adm_disk_setup_bytes,
+        aep_chrome_bytes,
+        aep_keyboard_bytes,
+    );
+
+    // Write MBR + Protective GPT entry (UEFI & Legacy-BIOS USB Flash Drive compatible)
+    disk[0..mbr_code.len()].copy_from_slice(mbr_code);
+    disk[440..444].copy_from_slice(&0xAB81_0001u32.to_le_bytes());
+    let part0 = &mut disk[446..462];
+    part0[0] = 0x80;
+    part0[1..4].copy_from_slice(&[0x00, 0x02, 0x00]);
+    part0[4] = 0xEE;
+    part0[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    part0[8..12].copy_from_slice(&1u32.to_le_bytes());
+    part0[12..16].copy_from_slice(&((REAL_PC_TOTAL_SECTORS - 1) as u32).to_le_bytes());
+    disk[510] = 0x55;
+    disk[511] = 0xAA;
+
+    let sizes = [
+        kernel_bytes.len(),
+        os_bytes.len(),
+        gui_bytes.len(),
+        adm_v1_bytes.len(),
+        adm_v2_bytes.len(),
+        aep_video_bytes.len(),
+        aep_firefox_bytes.len(),
+        adm_abantofs_bytes.len(),
+        adm_abantofs_v25_bytes.len(),
+        adm_ata_ahci_bytes.len(),
+        adm_netstack_bytes.len(),
+        adm_asutra_gpu_bytes.len(),
+        adm_acpi_power_bytes.len(),
+        adm_ps2_mouse_bytes.len(),
+        adm_usb_hid_bytes.len(),
+        adm_hybrid_input_bytes.len(),
+        adm_nvme_bytes.len(),
+        adm_disk_setup_bytes.len(),
+        aep_chrome_bytes.len(),
+        aep_keyboard_bytes.len(),
+    ];
+    write_boot_manifest_and_stage2(&mut disk, stage2_bin, &lbas, &sizes);
+
+    let mut part_array = vec![0u8; 128 * 128];
+    let esp_type_guid: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+        0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    ];
+    let esp_uniq_guid: [u8; 16] = [
+        0xA8, 0xB1, 0x81, 0x00, 0x10, 0x20, 0x40, 0x80,
+        0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11,
+    ];
+    part_array[0..16].copy_from_slice(&esp_type_guid);
+    part_array[16..32].copy_from_slice(&esp_uniq_guid);
+    part_array[32..40].copy_from_slice(&(ESP_START_LBA as u64).to_le_bytes());
+    part_array[40..48].copy_from_slice(&(ESP_END_LBA as u64).to_le_bytes());
+    for (i, ch) in "ABANTO-REAL-PC-ESP".encode_utf16().enumerate() {
+        part_array[56 + i * 2..58 + i * 2].copy_from_slice(&ch.to_le_bytes());
+    }
+
+    let part_crc = crc32(&part_array);
+    disk[2 * SECTOR_SIZE..2 * SECTOR_SIZE + part_array.len()].copy_from_slice(&part_array);
+    let backup_arr_lba = REAL_PC_TOTAL_SECTORS - 33;
+    disk[backup_arr_lba * SECTOR_SIZE..backup_arr_lba * SECTOR_SIZE + part_array.len()]
+        .copy_from_slice(&part_array);
+
+    let disk_guid: [u8; 16] = [
+        0x21, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88,
+        0x99, 0xAA, 0xAB, 0xBA, 0x81, 0x81, 0x00, 0x08,
+    ];
+
+    let build_gpt_hdr = |my_lba: u64, alt_lba: u64, entries_lba: u64| -> [u8; 512] {
+        let mut h = [0u8; 512];
+        h[0..8].copy_from_slice(b"EFI PART");
+        h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        h[12..16].copy_from_slice(&92u32.to_le_bytes());
+        h[24..32].copy_from_slice(&my_lba.to_le_bytes());
+        h[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+        h[40..48].copy_from_slice(&(ESP_START_LBA as u64).to_le_bytes());
+        h[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+        h[56..72].copy_from_slice(&disk_guid);
+        h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+        h[80..84].copy_from_slice(&128u32.to_le_bytes());
+        h[84..88].copy_from_slice(&128u32.to_le_bytes());
+        h[88..92].copy_from_slice(&part_crc.to_le_bytes());
+        let hcrc = crc32(&h[0..92]);
+        h[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        h
+    };
+
+    let pri_hdr = build_gpt_hdr(1, (REAL_PC_TOTAL_SECTORS - 1) as u64, 2);
+    let bak_hdr = build_gpt_hdr((REAL_PC_TOTAL_SECTORS - 1) as u64, 1, backup_arr_lba as u64);
+    disk[SECTOR_SIZE..2 * SECTOR_SIZE].copy_from_slice(&pri_hdr);
+    disk[(REAL_PC_TOTAL_SECTORS - 1) * SECTOR_SIZE..REAL_PC_TOTAL_SECTORS * SECTOR_SIZE]
+        .copy_from_slice(&bak_hdr);
+
+    fs::write(img_path, &disk).expect("write build/abanto-real-pc.img");
 }

@@ -8,9 +8,9 @@ pub const ABANTO_BOOT_MAGIC: u64 = 0x4F42_414E_544F_5631;
 pub const ABANTO_BOOT_VERSION: u32 = 0x0001_0000;
 
 pub const MAX_BOOT_MEMORY_SPANS: usize = 64;
-pub const MAX_BOOT_CAPSULES: usize = 24;
+pub const MAX_BOOT_CAPSULES: usize = 32;
 pub const MAX_BOOT_CORES: usize = 64;
-pub const CAPSULE_NAME_BYTES: usize = 32;
+pub const CAPSULE_NAME_BYTES: usize = 64;
 
 /// Execution topology chosen at boot time by firmware or boot manifest.
 #[repr(u32)]

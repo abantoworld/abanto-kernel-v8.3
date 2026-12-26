@@ -94,6 +94,10 @@ pub unsafe extern "sysv64" fn _start(handoff_raw: u64) -> ! {
 
     arch::cpu::init_gdt_tss_idt_and_syscall();
     mm::frame::enable_per_core_arenas();
+    nucleus::live_patch::init_live_patch_table();
+    kprintln!("[PATCH] Live Kernel Patching table armed");
+    nucleus::time_travel::init_flight_recorder();
+    kprintln!("[RECORDER] Deterministic TSC flight recorder active");
     let xsave_caps = arch::cpu::init_xsave_hardware();
     kprintln!(
         "[CPU] BSP GDT/TSS/IDT + Sovereign Trap MSRs active | XSAVE={:?} XCR0={:#x}",

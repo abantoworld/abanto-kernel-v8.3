@@ -733,6 +733,19 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
         } else {
             log_msg(d, b"[ADM:abantofs] v30 PQC (ML-KEM-512) + v24 AFS-ULTIMA hybrid mounted GPT Part2 ABANTO-AFS24 (horizon 2426, Ring-3 CR3).\n");
         }
+    } else if DriverContextBlockDevice::from_ctx(ctx as *const DriverContext).is_some() {
+        let mut fmt_buf = [0u8; 256];
+        let (fmt_rc, _) = format_afs24_volume(ctx as *const DriverContext, st_ptr, &mut fmt_buf);
+        if fmt_rc == 0 {
+            let conduit = unsafe { &mut *core::ptr::addr_of_mut!(NVME_VAULT_CONDUIT) };
+            if conduit.bound {
+                let _ = cow_vault::CowVault::recover_latest_valid(conduit);
+            }
+            d.status_flags |= 0x2;
+            log_msg(d, b"[AFS] Auto-formatted & mounted Power-Fail Safe CoW Vault\n");
+        } else {
+            log_msg(d, b"[ERROR] AbantoFS v24 format required! Use 'afs format <disk>' first.\n");
+        }
     } else {
         log_msg(d, b"[ERROR] AbantoFS v24 format required! Use 'afs format <disk>' first.\n");
     }

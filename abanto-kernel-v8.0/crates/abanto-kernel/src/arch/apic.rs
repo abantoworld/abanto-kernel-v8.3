@@ -140,6 +140,11 @@ pub fn ensure_x2apic_msr_on_core() {
     unsafe {
         let cpuid1 = core::arch::x86_64::__cpuid(1);
         let has_x2apic = (cpuid1.ecx & (1 << 21)) != 0;
+        let cur = rdmsr(IA32_APIC_BASE_MSR);
+        // Intel SDM Vol. 3A 10.12.1: transition through xAPIC (EN=1, EXTD=0) before x2APIC.
+        if (cur & APIC_BASE_ENABLE) == 0 {
+            wrmsr(IA32_APIC_BASE_MSR, (cur & !APIC_BASE_EXTD) | APIC_BASE_ENABLE);
+        }
         let mut msr = rdmsr(IA32_APIC_BASE_MSR) | APIC_BASE_ENABLE;
         if has_x2apic && X2APIC_ACTIVE.load(Ordering::Acquire) {
             msr |= APIC_BASE_EXTD;
@@ -162,32 +167,54 @@ pub fn send_init_sipi(dest_apic_id: u32, sipi_page: u8) {
         if X2APIC_ACTIVE.load(Ordering::Acquire) {
             let cpuid1 = core::arch::x86_64::__cpuid(1);
             if (cpuid1.ecx & (1 << 21)) != 0 {
+                // Intel SDM Vol. 3A 10.12.9: x2APIC WRMSR to ICR is not serializing; fence first.
+                core::arch::asm!("mfence", options(nostack, preserves_flags));
                 // INIT Assert (Delivery Mode = 101, Level = 1)
                 let init_icr = ((dest_apic_id as u64) << 32) | (0b101u64 << 8) | (1u64 << 14);
                 wrmsr(X2APIC_REG_ICR, init_icr);
-                for _ in 0..50_000 {
+                for _ in 0..80_000 {
                     core::hint::spin_loop();
                 }
                 // SIPI #1 and #2 (Delivery Mode = 110)
                 let sipi_icr = ((dest_apic_id as u64) << 32) | (0b110u64 << 8) | (sipi_page as u64);
+                core::arch::asm!("mfence", options(nostack, preserves_flags));
                 wrmsr(X2APIC_REG_ICR, sipi_icr);
-                for _ in 0..20_000 {
+                for _ in 0..30_000 {
                     core::hint::spin_loop();
                 }
+                core::arch::asm!("mfence", options(nostack, preserves_flags));
                 wrmsr(X2APIC_REG_ICR, sipi_icr);
                 return;
             }
         }
-        // xAPIC fallback
+        // xAPIC fallback with ICR delivery-status wait
+        for _ in 0..10_000 {
+            if (lapic_read(LAPIC_REG_ICR_LO) & (1 << 12)) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
         fence(Ordering::SeqCst);
         lapic_write(LAPIC_REG_ICR_HI, (dest_apic_id & 0xFF) << 24);
         lapic_write(LAPIC_REG_ICR_LO, (0b101u32 << 8) | (1 << 14));
-        for _ in 0..50_000 {
+        for _ in 0..80_000 {
+            core::hint::spin_loop();
+        }
+        for _ in 0..10_000 {
+            if (lapic_read(LAPIC_REG_ICR_LO) & (1 << 12)) == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
         lapic_write(LAPIC_REG_ICR_HI, (dest_apic_id & 0xFF) << 24);
         lapic_write(LAPIC_REG_ICR_LO, (0b110u32 << 8) | (sipi_page as u32));
-        for _ in 0..20_000 {
+        for _ in 0..30_000 {
+            core::hint::spin_loop();
+        }
+        for _ in 0..10_000 {
+            if (lapic_read(LAPIC_REG_ICR_LO) & (1 << 12)) == 0 {
+                break;
+            }
             core::hint::spin_loop();
         }
         lapic_write(LAPIC_REG_ICR_HI, (dest_apic_id & 0xFF) << 24);

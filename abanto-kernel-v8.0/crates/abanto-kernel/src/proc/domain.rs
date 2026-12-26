@@ -726,9 +726,22 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
         crate::proc::shield_record_syscall(dom.id);
 
         let Some(syscall) = SovereignCall::from_u64(num) else {
+            crate::nucleus::time_travel::record_flight_event(
+                crate::nucleus::time_travel::FLIGHT_KIND_CALL,
+                num as u16,
+                arg0,
+                KernelVerdict::InvalidVector.code(),
+            );
             frame.rax = KernelVerdict::InvalidVector as i64 as u64;
             return 0;
         };
+
+        crate::nucleus::time_travel::record_flight_event(
+            crate::nucleus::time_travel::FLIGHT_KIND_CALL,
+            num as u16,
+            arg0,
+            KernelVerdict::AkbOk.code(),
+        );
 
         match syscall {
             SovereignCall::AbDomainYield => {

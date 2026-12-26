@@ -471,7 +471,38 @@ impl CowVault {
                 recovered_from_alt: true,
                 commit_count: b.generation,
             }),
-            (None, None) => Ok(Self::EMPTY),
+            (None, None) => {
+                let mut sb_a = VaultSuperblock {
+                    magic: VAULT_MAGIC,
+                    version: VAULT_VERSION,
+                    flags: VAULT_FLAG_COMMITTED,
+                    generation: 0,
+                    next_free_lba: VAULT_DATA_START_LBA,
+                    active_slot_lba: SUPERBLOCK_A_LBA,
+                    data_lba: 0,
+                    data_bytes: 0,
+                    data_sectors: 0,
+                    entry_count: 0,
+                    data_fnv64: 0,
+                    data_sha3_256: [0u8; 32],
+                    sb_fnv64: 0,
+                    sb_sha3_256: [0u8; 32],
+                };
+                let mut sb_b = VaultSuperblock {
+                    active_slot_lba: SUPERBLOCK_B_LBA,
+                    ..sb_a
+                };
+                let raw_a = sb_a.encode_sealed();
+                let raw_b = sb_b.encode_sealed();
+                transport.store_sector(SUPERBLOCK_A_LBA, &raw_a)?;
+                transport.store_sector(SUPERBLOCK_B_LBA, &raw_b)?;
+                transport.flush_barrier()?;
+                Ok(Self {
+                    active: sb_b,
+                    recovered_from_alt: false,
+                    commit_count: 0,
+                })
+            }
         }
     }
 
