@@ -204,8 +204,8 @@ pub fn handle_osk_click(
         st.set_last(lbl);
 
         if let Some(icap) = input_cap {
-            let _ = ab_inject_key_event(icap, def.hid_usage, ascii, mods, true);
-            let _ = ab_inject_key_event(icap, def.hid_usage, ascii, mods, false);
+            let _ = ab_inject_key_event(icap, (def.hid_usage & 0xFF) as u8, ascii, mods, true);
+            let _ = ab_inject_key_event(icap, (def.hid_usage & 0xFF) as u8, ascii, mods, false);
         }
 
         if st.shift {

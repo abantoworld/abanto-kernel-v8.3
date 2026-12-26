@@ -5,7 +5,7 @@
 //! border resizing, draggable desktop icons, Aero Glass taskbar, and Abanto Start Menu.
 
 use crate::core::LineFmt;
-use crate::layout::{osk_window_dims, Rect, TASKBAR_H, TITLE_H};
+use crate::layout::{osk_window_dims, Rect, TASKBAR_H};
 use crate::widgets::osk_ref;
 
 pub const MAX_WINDOWS: usize = 128;
