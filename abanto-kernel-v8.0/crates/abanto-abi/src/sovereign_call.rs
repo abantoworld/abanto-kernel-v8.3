@@ -426,3 +426,269 @@ pub fn ab_chrono_arm(delta_cycles: u64, mode_flags: u64) -> KernelVerdict {
         KernelVerdict::AkbOk
     }
 }
+
+// ---------------------------------------------------------------------------
+// Sovereign Ring-3 Client Helpers (route strictly via `0xAB00..=0xAB3F`)
+// ---------------------------------------------------------------------------
+
+pub const FABRIC_OP_AIMA_CXL_BYTES: u64 = 0x01;
+pub const FABRIC_OP_GPU_SUBMIT: u64 = 0x02;
+pub const FABRIC_OP_NET_KICK: u64 = 0x03;
+pub const FABRIC_OP_NVME_READ: u64 = 0x04;
+pub const FABRIC_OP_CONSOLE_WRITE: u64 = 0x05;
+pub const FABRIC_OP_NVME_WRITE: u64 = 0x06;
+pub const FABRIC_OP_STORAGE_DISPATCH: u64 = 0x10;
+pub const FABRIC_OP_GDI_DISPATCH: u64 = 0x11;
+pub const FABRIC_OP_POWER_CONTROL: u64 = 0x12;
+pub const FABRIC_OP_INPUT_POLL: u64 = 0x13;
+pub const FABRIC_OP_INPUT_INJECT_KEY: u64 = 0x14;
+pub const FABRIC_OP_QUERY_CLOCK: u64 = 0x15;
+pub const FABRIC_OP_PIN_CORE: u64 = 0x16;
+pub const FABRIC_OP_MODULE_LIST: u64 = 0x20;
+pub const FABRIC_OP_MODULE_CATALOG: u64 = 0x21;
+pub const FABRIC_OP_MODULE_INSTALL: u64 = 0x22;
+pub const FABRIC_OP_MODULE_UPDATE: u64 = 0x23;
+pub const FABRIC_OP_MODULE_REMOVE: u64 = 0x24;
+pub const FABRIC_OP_PACKAGE_RUN: u64 = 0x25;
+pub const FABRIC_OP_NET_CHANNEL: u64 = 0x30;
+pub const FABRIC_OP_GRANT_MAP: u64 = 0x31;
+
+#[inline(always)]
+pub fn ab_console_write(console_cap: u64, msg: &[u8]) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_CONSOLE_WRITE,
+        msg.as_ptr() as u64,
+        msg.len() as u64,
+        console_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_gpu_submit(gpu_cap: u64) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_GPU_SUBMIT, 0, 0, gpu_cap)
+}
+
+#[inline(always)]
+pub fn ab_nvme_read_blocks(nvme_cap: u64, lba: u64, buf: &mut [u8], blocks: u64) -> i64 {
+    let _ = nvme_cap;
+    ab_fabric_dispatch(FABRIC_OP_NVME_READ, lba, blocks, buf.as_mut_ptr() as u64)
+}
+
+#[inline(always)]
+pub fn ab_nvme_write_blocks(nvme_cap: u64, lba: u64, buf: &[u8], blocks: u64) -> i64 {
+    let _ = nvme_cap;
+    ab_fabric_dispatch(FABRIC_OP_NVME_WRITE, lba, blocks, buf.as_ptr() as u64)
+}
+
+#[inline(always)]
+pub fn ab_grant_create(req: &mut crate::grant::GrantCreateRequest) -> i64 {
+    ab_grant_forge(req)
+}
+
+#[inline(always)]
+pub fn ab_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_GRANT_MAP, grant_id, peer_va, req_perms as u64)
+}
+
+#[inline(always)]
+pub fn ab_grant_revoke(grant_id: u64) -> i64 {
+    ab_grant_reclaim(grant_id).code()
+}
+
+#[inline(always)]
+pub fn ab_doorbell_register(grant_id: u64, peer_domain: u64, flags: u64) -> i64 {
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    unsafe {
+        invoke_sovereign4(SovereignCall::AbConduitBind, 0, grant_id, peer_domain, flags)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        let _ = (grant_id, peer_domain, flags);
+        0
+    }
+}
+
+#[inline(always)]
+pub fn ab_doorbell_ring(doorbell_id: u64, batch_count: u64) -> i64 {
+    ab_pulse_emit(doorbell_id, batch_count, 0)
+}
+
+#[inline(always)]
+pub fn ab_ipc_send(endpoint_cap: u64, msg: &[u8]) -> i64 {
+    let _ = endpoint_cap;
+    ab_pulse_emit(0, msg.as_ptr() as u64, msg.len() as u64)
+}
+
+#[inline(always)]
+pub fn ab_ipc_recv(endpoint_cap: u64, dst: &mut [u8]) -> i64 {
+    let _ = endpoint_cap;
+    ab_pulse_harvest(0, dst.as_mut_ptr() as u64, dst.len() as u64)
+}
+
+#[inline(always)]
+pub fn ab_yield() -> i64 {
+    ab_domain_yield().code()
+}
+
+#[inline(always)]
+pub fn ab_exit(code: u64) -> ! {
+    ab_domain_seal_exit(code)
+}
+
+#[inline(always)]
+pub fn ab_pin_domain_core(core_id: u64) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_PIN_CORE, core_id, 0, 0)
+}
+
+#[inline(always)]
+pub fn ab_query_clock() -> u64 {
+    let raw = ab_fabric_dispatch(FABRIC_OP_QUERY_CLOCK, 0, 0, 0);
+    if raw > 0 { raw as u64 } else { 0 }
+}
+
+#[inline(always)]
+pub fn ab_input_poll(input_cap: u64) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_INPUT_POLL, 0, 0, input_cap)
+}
+
+#[inline(always)]
+pub fn ab_inject_key_event(
+    input_cap: u64,
+    hid_usage: u8,
+    ascii: u8,
+    mods: u8,
+    pressed: bool,
+) -> i64 {
+    let packed = (hid_usage as u64)
+        | ((ascii as u64) << 8)
+        | ((mods as u64) << 16)
+        | ((pressed as u64) << 24);
+    ab_fabric_dispatch(FABRIC_OP_INPUT_INJECT_KEY, packed, 0, input_cap)
+}
+
+#[inline(always)]
+pub fn ab_power_control(power_cap: u64, mode: u64) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_POWER_CONTROL, mode, 0, power_cap)
+}
+
+#[inline(always)]
+pub fn ab_vfs_dispatch(fs_cap: u64, req: &mut crate::module_lifecycle::VfsOpRequest) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_STORAGE_DISPATCH,
+        req as *mut _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::VfsOpRequest>() as u64,
+        fs_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_gdi_dispatch(
+    gdi_cap: u64,
+    req: &mut crate::gdi::GdiRequest,
+    sideband: &mut [u8],
+) -> i64 {
+    let _ = sideband;
+    ab_fabric_dispatch(
+        FABRIC_OP_GDI_DISPATCH,
+        req as *mut _ as u64,
+        core::mem::size_of::<crate::gdi::GdiRequest>() as u64,
+        gdi_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_module_list(
+    mod_cap: u64,
+    out: &mut crate::module_lifecycle::AdmModuleListResponse,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_MODULE_LIST,
+        out as *mut _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmModuleListResponse>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_module_catalog(
+    mod_cap: u64,
+    out: &mut crate::module_lifecycle::AdmCatalogResponse,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_MODULE_CATALOG,
+        out as *mut _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmCatalogResponse>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_module_install(
+    mod_cap: u64,
+    req: &crate::module_lifecycle::AdmLifecycleRequest,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_MODULE_INSTALL,
+        req as *const _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_module_update(
+    mod_cap: u64,
+    req: &crate::module_lifecycle::AdmLifecycleRequest,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_MODULE_UPDATE,
+        req as *const _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_module_remove(
+    mod_cap: u64,
+    req: &crate::module_lifecycle::AdmLifecycleRequest,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_MODULE_REMOVE,
+        req as *const _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_package_run(
+    mod_cap: u64,
+    req: &crate::module_lifecycle::AdmLifecycleRequest,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_PACKAGE_RUN,
+        req as *const _ as u64,
+        core::mem::size_of::<crate::module_lifecycle::AdmLifecycleRequest>() as u64,
+        mod_cap,
+    )
+}
+
+#[inline(always)]
+pub fn ab_net_kick(net_cap: u64) -> i64 {
+    ab_fabric_dispatch(FABRIC_OP_NET_KICK, 0, 0, net_cap)
+}
+
+#[inline(always)]
+pub fn ab_net_channel_dispatch(
+    net_cap: u64,
+    req: &mut crate::fabric_channel::FabricNetRequest,
+) -> i64 {
+    ab_fabric_dispatch(
+        FABRIC_OP_NET_CHANNEL,
+        req as *mut _ as u64,
+        core::mem::size_of::<crate::fabric_channel::FabricNetRequest>() as u64,
+        net_cap,
+    )
+}
+

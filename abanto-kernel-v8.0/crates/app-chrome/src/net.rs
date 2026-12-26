@@ -1,7 +1,7 @@
 //! Pure `#![no_std]` Zero-Heap HTTPS/HTTP Network Client (`chrome.aep` -> `netstack.adm`)
 //!
 //! Connects to `netstack.adm` (`ADM_ID_NETSTACK = 212`) via Ring-3 socket syscalls:
-//! - DNS resolution (`NetSocketOp::DnsResolve` / `Connect`)
+//! - DNS resolution (`FabricNetOp::DnsResolve` / `Connect`)
 //! - TCP + TLS 1.3 hybrid handshake (`tls_version = 13`, ALPN `h2` / `http/1.1`)
 //! - HTTP/1.1 `GET` + HTTP/2 connection preface & frame header encoding
 //! - HTTP 301/302/303/307/308 redirect following (bounded, relative + absolute URLs)
@@ -14,15 +14,11 @@ use abanto_abi::doorbell::{
 use abanto_abi::grant::{
     GrantCreateRequest, GRANT_FLAG_NONE, GRANT_PEER_ANY_ADM, GRANT_PERM_RW,
 };
-use abanto_abi::net_socket::{
-    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_ID_NETSTACK, ADM_NET_DATA_MAX,
-    NET_REQ_FLAG_DOORBELL_RING, NET_REQ_FLAG_ZERO_COPY_GRANT,
+use abanto_abi::fabric_channel::{
+    FabricIpAddr, FabricProto, FabricNetOp, FabricNetRequest, ADM_ID_NETSTACK, ADM_FABRIC_DATA_MAX,
+    FABRIC_REQ_FLAG_DOORBELL_RING, FABRIC_REQ_FLAG_ZERO_COPY_GRANT,
 };
-use abanto_abi::syscall::{
-    sys_doorbell_register, sys_doorbell_ring, sys_grant_create, sys_grant_revoke, sys_net_close,
-    sys_net_connect, sys_net_poll, sys_net_recv, sys_net_send, sys_net_socket_open,
-    sys_net_tls_handshake,
-};
+use abanto_abi::sovereign_call::{ab_doorbell_register, ab_doorbell_ring, ab_grant_create, ab_grant_revoke, ab_net_channel_dispatch};
 
 pub const HTTP_RESP_BUF_SIZE: usize = 262_144;
 pub const MAX_URL_BYTES: usize = 256;
@@ -38,12 +34,12 @@ pub static mut HTTP_RESP_BUF: [u8; HTTP_RESP_BUF_SIZE] = [0u8; HTTP_RESP_BUF_SIZ
 
 #[repr(C, align(4096))]
 struct PageAlignedNetIoBuf {
-    bytes: [u8; ADM_NET_DATA_MAX],
+    bytes: [u8; ADM_FABRIC_DATA_MAX],
 }
 
-/// Fixed 16 KiB page-aligned zero-copy grant window matching `ADM_NET_DATA_MAX`.
+/// Fixed 16 KiB page-aligned zero-copy grant window matching `ADM_FABRIC_DATA_MAX`.
 static mut NET_IO_BUF: PageAlignedNetIoBuf = PageAlignedNetIoBuf {
-    bytes: [0u8; ADM_NET_DATA_MAX],
+    bytes: [0u8; ADM_FABRIC_DATA_MAX],
 };
 
 /// Fixed 8 KiB page-aligned SPSC async doorbell ring shared with `netstack.adm`.
@@ -67,26 +63,26 @@ fn ensure_net_doorbell(net_sock_cap: u64) -> (u64, u64) {
         GRANT_PERM_RW,
         GRANT_FLAG_NONE,
     );
-    if sys_grant_create(&mut db_grant_req) <= 0 || db_grant_req.out_grant_id == 0 {
+    if ab_grant_create(&mut db_grant_req) <= 0 || db_grant_req.out_grant_id == 0 {
         return (0, 0);
     }
     let db_grant_id = db_grant_req.out_grant_id;
-    let db_rc = sys_doorbell_register(db_grant_id, GRANT_PEER_ANY_ADM, DB_FLAG_IRQ_WAKE as u64);
+    let db_rc = ab_doorbell_register(db_grant_id, GRANT_PEER_ANY_ADM, DB_FLAG_IRQ_WAKE as u64);
     if db_rc <= 0 {
-        let _ = sys_grant_revoke(db_grant_id);
+        let _ = ab_grant_revoke(db_grant_id);
         return (0, 0);
     }
     let db_id = db_rc as u64;
     unsafe {
         (*hdr_ptr).doorbell_id = db_id;
     }
-    let mut bind_req = NetSocketRequest::new(NetSocketOp::BindDoorbell);
-    bind_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
+    let mut bind_req = FabricNetRequest::new(FabricNetOp::BindDoorbell);
+    bind_req.flags |= FABRIC_REQ_FLAG_DOORBELL_RING;
     bind_req.data_ptr = db_grant_id;
     bind_req.data_cap = core::mem::size_of::<DoorbellRingHeader>() as u32;
     bind_req.conduit_slot = (db_id & 0x7FFF_FFFF) as i32;
-    if sys_net_poll(net_sock_cap, &mut bind_req) < 0 {
-        let _ = sys_grant_revoke(db_grant_id);
+    if ab_net_channel_dispatch(net_sock_cap, &mut bind_req) < 0 {
+        let _ = ab_grant_revoke(db_grant_id);
         return (0, 0);
     }
     unsafe {
@@ -601,27 +597,27 @@ pub fn fetch_live_url(
         }
 
         // 1. DNS lookup via netstack.adm (DoT/853 + UDP/53).
-        let mut dns_req = NetSocketRequest::new(NetSocketOp::DnsResolve);
+        let mut dns_req = FabricNetRequest::new(FabricNetOp::DnsResolve);
         dns_req.set_host(current.host_bytes());
         dns_req.tls_version = if current.tls { 13 } else { 0 };
-        let peer_ip = if sys_net_poll(net_sock_cap, &mut dns_req) >= 0
+        let peer_ip = if ab_net_channel_dispatch(net_sock_cap, &mut dns_req) >= 0
             && dns_req.peer_ip.as_v4() != [0; 4]
         {
             dns_req.peer_ip
         } else {
             // Allow netstack.adm Connect handler to also retry DNS resolution.
-            NetIpAddr::ZERO_V4
+            FabricIpAddr::ZERO_V4
         };
 
         // 2. Open socket (`Tls13` for HTTPS, `Http1` for plaintext HTTP).
-        let mut open_req = NetSocketRequest::new(NetSocketOp::Open);
+        let mut open_req = FabricNetRequest::new(FabricNetOp::Open);
         open_req.proto = if current.tls {
-            NetProto::Tls13 as u8
+            FabricProto::Tls13 as u8
         } else {
-            NetProto::Http1 as u8
+            FabricProto::Http1 as u8
         };
         open_req.tls_version = if current.tls { 13 } else { 0 };
-        let fd = sys_net_socket_open(net_sock_cap, &mut open_req);
+        let fd = ab_net_channel_dispatch(net_sock_cap, &mut open_req);
         if fd < 0 {
             return Err(FetchError::ConnectFailed);
         }
@@ -632,17 +628,17 @@ pub fn fetch_live_url(
         };
 
         // 3. TCP Connect (with optional TFO + BBR managed by netstack.adm).
-        let mut conn_req = NetSocketRequest::new(NetSocketOp::Connect);
+        let mut conn_req = FabricNetRequest::new(FabricNetOp::Connect);
         conn_req.conduit_slot = conduit_slot;
         conn_req.set_host(current.host_bytes());
         conn_req.peer_ip = peer_ip;
         conn_req.port = current.port;
         conn_req.tls_version = if current.tls { 13 } else { 0 };
-        let conn_rc = sys_net_connect(net_sock_cap, &mut conn_req);
+        let conn_rc = ab_net_channel_dispatch(net_sock_cap, &mut conn_req);
         if conn_rc < 0 {
-            let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
+            let mut close_req = FabricNetRequest::new(FabricNetOp::Close);
             close_req.conduit_slot = conduit_slot;
-            let _ = sys_net_close(net_sock_cap, &mut close_req);
+            let _ = ab_net_channel_dispatch(net_sock_cap, &mut close_req);
             return Err(if conn_req.status_code == -3 {
                 FetchError::DnsFailed
             } else {
@@ -655,16 +651,16 @@ pub fn fetch_live_url(
         // 4. TLS 1.3 handshake with ALPN h2 preference (fallback to http/1.1).
         let mut alpn = 1u16;
         if current.tls {
-            let mut tls_req = NetSocketRequest::new(NetSocketOp::TlsHandshake);
+            let mut tls_req = FabricNetRequest::new(FabricNetOp::TlsHandshake);
             tls_req.conduit_slot = conduit_slot;
             tls_req.set_host(current.host_bytes());
             tls_req.port = current.port;
             tls_req.tls_version = 13;
             tls_req.alpn_proto = 2; // Request h2, accept http/1.1
-            if sys_net_tls_handshake(net_sock_cap, &mut tls_req) < 0 {
-                let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
+            if ab_net_channel_dispatch(net_sock_cap, &mut tls_req) < 0 {
+                let mut close_req = FabricNetRequest::new(FabricNetOp::Close);
                 close_req.conduit_slot = conduit_slot;
-                let _ = sys_net_close(net_sock_cap, &mut close_req);
+                let _ = ab_net_channel_dispatch(net_sock_cap, &mut close_req);
                 return Err(FetchError::TlsFailed);
             }
             alpn = if tls_req.alpn_proto == 2 { 2 } else { 1 };
@@ -681,12 +677,12 @@ pub fn fetch_live_url(
         };
         let mut grant_req = GrantCreateRequest::new(
             io_buf.as_ptr() as u64,
-            ADM_NET_DATA_MAX as u64,
+            ADM_FABRIC_DATA_MAX as u64,
             GRANT_PEER_ANY_ADM,
             GRANT_PERM_RW,
             GRANT_FLAG_NONE,
         );
-        let grant_id: u64 = if sys_grant_create(&mut grant_req) > 0 && grant_req.out_grant_id != 0 {
+        let grant_id: u64 = if ab_grant_create(&mut grant_req) > 0 && grant_req.out_grant_id != 0 {
             grant_req.out_grant_id
         } else {
             0
@@ -712,11 +708,11 @@ pub fn fetch_live_url(
                 if db_hdr.try_push(&poll_desc).is_ok() {
                     batch += 1;
                 }
-                let _ = sys_doorbell_ring(db_id, batch);
-                let mut kick_poll = NetSocketRequest::new(NetSocketOp::Poll);
+                let _ = ab_doorbell_ring(db_id, batch);
+                let mut kick_poll = FabricNetRequest::new(FabricNetOp::Poll);
                 kick_poll.conduit_slot = conduit_slot;
-                kick_poll.flags |= NET_REQ_FLAG_DOORBELL_RING;
-                let _ = sys_net_poll(net_sock_cap, &mut kick_poll);
+                kick_poll.flags |= FABRIC_REQ_FLAG_DOORBELL_RING;
+                let _ = ab_net_channel_dispatch(net_sock_cap, &mut kick_poll);
                 if db_hdr.is_empty() {
                     transmitted_via_doorbell = true;
                 }
@@ -724,25 +720,25 @@ pub fn fetch_live_url(
         }
 
         if !transmitted_via_doorbell {
-            let mut send_req = NetSocketRequest::new(NetSocketOp::Send);
+            let mut send_req = FabricNetRequest::new(FabricNetOp::Send);
             send_req.conduit_slot = conduit_slot;
             send_req.port = current.port;
             send_req.tls_version = if current.tls { 13 } else { 0 };
             send_req.alpn_proto = alpn;
             if grant_id != 0 {
-                send_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
+                send_req.flags |= FABRIC_REQ_FLAG_ZERO_COPY_GRANT;
                 send_req.data_ptr = grant_id;
             } else {
                 send_req.data_ptr = io_buf.as_ptr() as u64;
             }
             send_req.data_len = req_len as u32;
-            if sys_net_send(net_sock_cap, &mut send_req) < 0 {
+            if ab_net_channel_dispatch(net_sock_cap, &mut send_req) < 0 {
                 if grant_id != 0 {
-                    let _ = sys_grant_revoke(grant_id);
+                    let _ = ab_grant_revoke(grant_id);
                 }
-                let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
+                let mut close_req = FabricNetRequest::new(FabricNetOp::Close);
                 close_req.conduit_slot = conduit_slot;
-                let _ = sys_net_close(net_sock_cap, &mut close_req);
+                let _ = ab_net_channel_dispatch(net_sock_cap, &mut close_req);
                 return Err(FetchError::SendFailed);
             }
         }
@@ -768,28 +764,28 @@ pub fn fetch_live_url(
                     (idle_polls as u64).wrapping_add(1),
                 );
                 if db_hdr.try_push(&batch_desc).is_ok() {
-                    let _ = sys_doorbell_ring(db_id, 1);
+                    let _ = ab_doorbell_ring(db_id, 1);
                 }
             } else {
-                let mut poll_req = NetSocketRequest::new(NetSocketOp::Poll);
+                let mut poll_req = FabricNetRequest::new(FabricNetOp::Poll);
                 poll_req.conduit_slot = conduit_slot;
-                let _ = sys_net_poll(net_sock_cap, &mut poll_req);
+                let _ = ab_net_channel_dispatch(net_sock_cap, &mut poll_req);
             }
 
-            let want = (HTTP_RESP_BUF_SIZE - total_rx).min(ADM_NET_DATA_MAX);
-            let mut recv_req = NetSocketRequest::new(NetSocketOp::Recv);
+            let want = (HTTP_RESP_BUF_SIZE - total_rx).min(ADM_FABRIC_DATA_MAX);
+            let mut recv_req = FabricNetRequest::new(FabricNetOp::Recv);
             recv_req.conduit_slot = conduit_slot;
             if db_id != 0 {
-                recv_req.flags |= NET_REQ_FLAG_DOORBELL_RING;
+                recv_req.flags |= FABRIC_REQ_FLAG_DOORBELL_RING;
             }
             if grant_id != 0 {
-                recv_req.flags |= NET_REQ_FLAG_ZERO_COPY_GRANT;
+                recv_req.flags |= FABRIC_REQ_FLAG_ZERO_COPY_GRANT;
                 recv_req.data_ptr = grant_id;
             } else {
                 recv_req.data_ptr = io_buf.as_mut_ptr() as u64;
             }
             recv_req.data_cap = want as u32;
-            let got_rc = sys_net_recv(net_sock_cap, &mut recv_req);
+            let got_rc = ab_net_channel_dispatch(net_sock_cap, &mut recv_req);
             let got = (recv_req.bytes_transferred as usize).min(want);
             if got_rc < 0 {
                 break;
@@ -831,11 +827,11 @@ pub fn fetch_live_url(
 
         // 7. Revoke zero-copy grant and close socket cleanly.
         if grant_id != 0 {
-            let _ = sys_grant_revoke(grant_id);
+            let _ = ab_grant_revoke(grant_id);
         }
-        let mut close_req = NetSocketRequest::new(NetSocketOp::Close);
+        let mut close_req = FabricNetRequest::new(FabricNetOp::Close);
         close_req.conduit_slot = conduit_slot;
-        let _ = sys_net_close(net_sock_cap, &mut close_req);
+        let _ = ab_net_channel_dispatch(net_sock_cap, &mut close_req);
 
         if total_rx == 0 {
             return Err(FetchError::EmptyResponse);

@@ -9,7 +9,7 @@
 
 use abanto_abi::capability::{CapabilityKind, CapabilityToken};
 use abanto_abi::module_lifecycle::{DriverContext, ADM_MMIO_VA, PKG_KIND_ADM};
-use abanto_abi::syscall::{sys_console_write, sys_ipc_send, sys_yield, SyscallError};
+use abanto_abi::sovereign_call::{ab_console_write, ab_ipc_send, ab_yield, KernelVerdict};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -197,7 +197,7 @@ pub extern "C" fn abanto_drv_map_mmio(
     out_vaddr: *mut u64,
 ) -> i32 {
     if out_vaddr.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     if (bar_index as usize) >= MAX_PCI_BARS || size_bytes == 0 {
         return SdkError::InvalidHeader as i32;
@@ -261,7 +261,7 @@ pub extern "C" fn abanto_drv_alloc_static_dma(
     out_phys: *mut u64,
 ) -> i32 {
     if out_vaddr.is_null() || out_phys.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     if byte_len == 0 || byte_len > DRV_STATIC_DMA_BYTES {
         return SdkError::BufferTooSmall as i32;
@@ -340,7 +340,7 @@ pub extern "C" fn abanto_drv_alloc_static_dma(
             return SdkError::BufferTooSmall as i32;
         };
         if va_end >= 0x0000_8000_0000_0000 {
-            return SyscallError::PermissionDenied as i32;
+            return KernelVerdict::CapSealMismatch as i32;
         }
         (va_off, pa_off)
     };
@@ -366,17 +366,17 @@ pub extern "C" fn abanto_drv_ack_irq(irq_line: u8) -> i32 {
         return SdkError::MissingCapability as i32;
     }
     if bound_irq != 0xFF && bound_irq != irq_line {
-        return SyscallError::PermissionDenied as i32;
+        return KernelVerdict::CapSealMismatch as i32;
     }
     DRV_IRQ_ACK_COUNT.fetch_add(1, Ordering::AcqRel);
     if let Some(cb) = hook {
         return cb(irq_line, irq_cap.handle);
     }
-    let _ = sys_yield();
+    let _ = ab_yield();
     0
 }
 
-/// Sends a zero-heap IPC reply payload over `endpoint_cap` via `sys_ipc_send`.
+/// Sends a zero-heap IPC reply payload over `endpoint_cap` via `ab_ipc_send`.
 #[no_mangle]
 pub extern "C" fn abanto_drv_ipc_reply(
     endpoint_cap: u64,
@@ -387,7 +387,7 @@ pub extern "C" fn abanto_drv_ipc_reply(
         return SdkError::MissingCapability as isize;
     }
     if msg_ptr.is_null() {
-        return SyscallError::InvalidPointer as isize;
+        return KernelVerdict::ArenaOutOfBounds as isize;
     }
     if msg_len == 0 {
         return 0;
@@ -396,7 +396,7 @@ pub extern "C" fn abanto_drv_ipc_reply(
         return SdkError::BufferTooSmall as isize;
     }
     let slice = unsafe { core::slice::from_raw_parts(msg_ptr, msg_len) };
-    let rc = sys_ipc_send(endpoint_cap, slice);
+    let rc = ab_ipc_send(endpoint_cap, slice);
     if rc < 0 {
         rc as isize
     } else {
@@ -408,7 +408,7 @@ pub extern "C" fn abanto_drv_ipc_reply(
 #[no_mangle]
 pub extern "C" fn abanto_drv_log(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32 {
     if msg_ptr.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     let console_cap = unsafe { (*core::ptr::addr_of!(DRV_HOST_STATE)).console_cap.handle };
     if console_cap == 0 {
@@ -432,7 +432,7 @@ pub extern "C" fn abanto_drv_log(level: u32, msg_ptr: *const u8, msg_len: usize)
         stack_buf[total] = b'\n';
         total += 1;
     }
-    let rc = sys_console_write(console_cap, &stack_buf[..total]);
+    let rc = ab_console_write(console_cap, &stack_buf[..total]);
     if rc < 0 {
         rc as i32
     } else {

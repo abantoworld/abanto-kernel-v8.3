@@ -7,7 +7,7 @@
 //!   backward-compatible.
 
 use crate::cli::{write_str, write_u64_dec};
-use abanto_abi::syscall::sys_console_write;
+use abanto_abi::sovereign_call::ab_console_write;
 use abanto_sdk::{
     bind_service_host_hooks, SdkError, ServiceEntry, ServiceHostHooks, ServiceRegistry, AUTO_ID,
     MAX_SERVICES, PKG_KIND_ADM, PKG_KIND_AEP, SERVICE_NAME_MAX, SVC_APP_SETUP, SVC_BLOCK_ATA_AHCI,
@@ -196,7 +196,7 @@ pub fn print_services(console_cap: u64) {
                 _ => "SYS  | ",
             },
         );
-        let _ = sys_console_write(console_cap, e.name_bytes());
+        let _ = ab_console_write(console_cap, e.name_bytes());
         write_str(console_cap, "\n");
     }
     let _ = AUTO_ID;

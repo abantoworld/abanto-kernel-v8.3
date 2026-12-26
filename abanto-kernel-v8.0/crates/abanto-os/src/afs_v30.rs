@@ -2,13 +2,13 @@
 //!
 //! Zero filesystem format logic lives inside `abanto-os.aos`. Every command
 //! (`ls`, `mkdir`, `write`, `cat`, `rm`, `snapshot`, `rollback`, `scrub`, `db`, `gc`)
-//! is marshaled into a `VfsOpRequest` and dispatched via `SyscallNumber::VfsDispatch`
+//! is marshaled into a `VfsOpRequest` and dispatched via `SovereignCall::AbFabricDispatch`
 //! into whichever `.adm` filesystem driver is currently mounted (`abantofs.adm`).
 
 use abanto_abi::module_lifecycle::{
     AbantoUri, VfsOpKind, VfsOpRequest, ADM_VFS_DATA_MAX, URI_ABANTO_ROOT, URI_SCHEME_ABANTO,
 };
-use abanto_abi::syscall::{sys_vfs_dispatch, SyscallError};
+use abanto_abi::sovereign_call::{ab_vfs_dispatch, KernelVerdict};
 
 pub const MAX_VFS_IO_BYTES: usize = ADM_VFS_DATA_MAX;
 
@@ -111,7 +111,7 @@ impl FsClient {
             return -2;
         }
         let mut req = VfsOpRequest::new(VfsOpKind::Status, URI_ABANTO_ROOT, b"");
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc >= 0 {
             self.sync_from_req(&req);
         }
@@ -132,9 +132,9 @@ impl FsClient {
         }
         let mut req = if strict_uri {
             if AbantoUri::parse(uri).is_err() {
-                return Err(SyscallError::InvalidUriScheme as i64);
+                return Err(KernelVerdict::ArtifactRejected as i64);
             }
-            VfsOpRequest::try_new(op, uri, arg).map_err(|_| SyscallError::InvalidUriScheme as i64)?
+            VfsOpRequest::try_new(op, uri, arg).map_err(|_| KernelVerdict::ArtifactRejected as i64)?
         } else {
             let mut r = VfsOpRequest::new(op, uri, arg);
             // Non-path ops (DbPut/DbQuery table names, Format/VerifyDisk disk labels)
@@ -146,7 +146,7 @@ impl FsClient {
         req.data_ptr = if cap > 0 { buf.as_mut_ptr() as u64 } else { 0 };
         req.data_cap = cap as u32;
         req.data_len = in_len.min(cap) as u32;
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         self.sync_from_req(&req);
         if rc < 0 {
             return Err(rc);
@@ -175,7 +175,7 @@ impl FsClient {
 
     pub fn write_file(&mut self, uri: &[u8], data: &[u8], scratch: &mut [u8]) -> Result<(), i64> {
         if AbantoUri::parse(uri).is_err() {
-            return Err(SyscallError::InvalidUriScheme as i64);
+            return Err(KernelVerdict::ArtifactRejected as i64);
         }
         let n = data.len().min(scratch.len()).min(MAX_VFS_IO_BYTES);
         scratch[..n].copy_from_slice(&data[..n]);
@@ -190,7 +190,7 @@ impl FsClient {
         scratch: &mut [u8],
     ) -> Result<(), i64> {
         if AbantoUri::parse(uri).is_err() {
-            return Err(SyscallError::InvalidUriScheme as i64);
+            return Err(KernelVerdict::ArtifactRejected as i64);
         }
         let n = len.min(scratch.len()).min(MAX_VFS_IO_BYTES);
         self.dispatch_with_buf(VfsOpKind::Write, uri, b"", n, scratch, true)

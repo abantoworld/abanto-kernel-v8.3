@@ -1,10 +1,10 @@
 //! Google Chrome-Clone Browser Widget (`chrome.aep` — HTML5 + CSS3 + JS + CRB1, `#![no_std]`)
 
-use abanto_abi::net_socket::{
-    ChromiumBridgeHeader, ChromiumBridgeMsgKind, NetSocketOp, NetSocketRequest,
+use abanto_abi::fabric_channel::{
+    ChromiumBridgeHeader, ChromiumBridgeMsgKind, FabricNetOp, FabricNetRequest,
     CHROMIUM_BRIDGE_MAGIC,
 };
-use abanto_abi::syscall::sys_net_send;
+use abanto_abi::sovereign_call::ab_net_channel_dispatch;
 
 use crate::core::{ascii_eq_ignore_case, find_bytes, parse_hex_color, trim_ascii, LineFmt};
 use crate::input::KeyAction;
@@ -166,7 +166,7 @@ pub fn chrome_navigate(
     let mut fetched_ok = false;
     if let Some(nc) = net_sock_cap {
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CHROME_NET_SCRATCH) };
-        let mut req = NetSocketRequest::new(NetSocketOp::HttpFetch);
+        let mut req = FabricNetRequest::new(FabricNetOp::HttpFetch);
         req.set_host(host);
         req.set_path(path);
         req.port = port;
@@ -174,7 +174,7 @@ pub fn chrome_navigate(
         req.alpn_proto = if tls { 2 } else { 1 };
         req.data_ptr = scratch.as_mut_ptr() as u64;
         req.data_cap = scratch.len() as u32;
-        if sys_net_send(nc, &mut req) >= 0 && req.bytes_transferred > 0 {
+        if ab_net_channel_dispatch(nc, &mut req) >= 0 && req.bytes_transferred > 0 {
             let blen = (req.bytes_transferred as usize).min(scratch.len());
             let (fb_title, _, _) = builtin_html_for_url(url);
             parse_html_into_tab(tab, &scratch[..blen], fb_title);

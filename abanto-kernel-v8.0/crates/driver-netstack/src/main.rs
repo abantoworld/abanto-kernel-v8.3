@@ -26,12 +26,12 @@ use abanto_abi::doorbell::{
 use abanto_abi::module_lifecycle::DriverContext;
 use abanto_abi::net_ring::MAX_ETH_FRAME_BYTES;
 use abanto_abi::grant::{GRANT_PERM_READ, GRANT_PERM_RW};
-use abanto_abi::net_socket::{
-    NetIpAddr, NetProto, NetSocketOp, NetSocketRequest, ADM_NET_DATA_MAX, ADM_NET_DOORBELL_VA,
-    ADM_NET_GRANT_VA, CHROMIUM_BRIDGE_MAGIC, NET_MAX_SOCKETS, NET_REQ_FLAG_DOORBELL_RING,
-    NET_REQ_FLAG_ZERO_COPY_GRANT,
+use abanto_abi::fabric_channel::{
+    FabricIpAddr, FabricProto, FabricNetOp, FabricNetRequest, ADM_FABRIC_DATA_MAX, ADM_FABRIC_DOORBELL_VA,
+    ADM_FABRIC_GRANT_VA, CHROMIUM_BRIDGE_MAGIC, FABRIC_MAX_CHANNELS, FABRIC_REQ_FLAG_DOORBELL_RING,
+    FABRIC_REQ_FLAG_ZERO_COPY_GRANT,
 };
-use abanto_abi::syscall::{sys_console_write, sys_doorbell_ring, sys_exit, sys_grant_map};
+use abanto_abi::sovereign_call::{ab_console_write, ab_doorbell_ring, ab_exit, ab_grant_map};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::mem::{align_of, size_of};
 use core::panic::PanicInfo;
@@ -66,7 +66,7 @@ use crate::tcp_bbr::{
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -128,7 +128,7 @@ struct SocketSlot {
 impl SocketSlot {
     const EMPTY: Self = Self {
         in_use: false,
-        proto: NetProto::Tcp as u8,
+        proto: FabricProto::Tcp as u8,
         tcp_state: TcpConnState::Closed,
         tls_established: false,
         tls_hybrid_pqc: false,
@@ -180,7 +180,7 @@ struct NetStackState {
     firewall: ZeroTrustFirewall,
     arp_table: [ArpEntry; ARP_CACHE_SIZE],
     ndp_table: [NdpEntry; NDP_CACHE_SIZE],
-    sockets: [SocketSlot; NET_MAX_SOCKETS],
+    sockets: [SocketSlot; FABRIC_MAX_CHANNELS],
 }
 
 static mut NET_STATE: NetStackState = NetStackState {
@@ -208,10 +208,10 @@ static mut NET_STATE: NetStackState = NetStackState {
     firewall: ZeroTrustFirewall::new(),
     arp_table: [ArpEntry::EMPTY; ARP_CACHE_SIZE],
     ndp_table: [NdpEntry::EMPTY; NDP_CACHE_SIZE],
-    sockets: [SocketSlot::EMPTY; NET_MAX_SOCKETS],
+    sockets: [SocketSlot::EMPTY; FABRIC_MAX_CHANNELS],
 };
 
-static mut MLKEM_KEYS: [MlKemKeySlot; NET_MAX_SOCKETS] = [MlKemKeySlot::EMPTY; NET_MAX_SOCKETS];
+static mut MLKEM_KEYS: [MlKemKeySlot; FABRIC_MAX_CHANNELS] = [MlKemKeySlot::EMPTY; FABRIC_MAX_CHANNELS];
 static mut TX_SCRATCH: [u8; 2048] = [0u8; 2048];
 static mut TLS_SCRATCH: [u8; 2048] = [0u8; 2048];
 static mut REPLY_SCRATCH: [u8; 512] = [0u8; 512];
@@ -221,7 +221,7 @@ static mut REPLY_SCRATCH: [u8; 512] = [0u8; 512];
 #[inline]
 fn log(console_cap: u64, msg: &[u8]) {
     if console_cap != 0 {
-        let _ = sys_console_write(console_cap, msg);
+        let _ = ab_console_write(console_cap, msg);
     }
 }
 
@@ -345,7 +345,7 @@ fn zero_socket_secrets(idx: usize, s: &mut SocketSlot) {
     s.x25519_priv.fill(0);
     s.tls_keys = Tls13Keys::EMPTY;
     let keys = unsafe { &mut *core::ptr::addr_of_mut!(MLKEM_KEYS) };
-    if idx < NET_MAX_SOCKETS {
+    if idx < FABRIC_MAX_CHANNELS {
         keys[idx].active = false;
         keys[idx].dk.fill(0);
         keys[idx].ek.fill(0);
@@ -446,7 +446,7 @@ fn resolve_host_ipv4(st: &mut NetStackState, host: &[u8]) -> Option<[u8; 4]> {
 // ---------------- TLS 1.3 Hybrid Record Send / Decrypt ----------------
 
 fn send_tls13_app_data(st: &mut NetStackState, sock_idx: usize, plaintext: &[u8]) -> usize {
-    if sock_idx >= NET_MAX_SOCKETS || plaintext.is_empty() {
+    if sock_idx >= FABRIC_MAX_CHANNELS || plaintext.is_empty() {
         return 0;
     }
     let max_chunk = (RX_BUF_CAP - 32).min(1380);
@@ -790,7 +790,7 @@ fn process_rx_frame(st: &mut NetStackState, frame: &[u8]) {
                     s.ack_rx = seq.wrapping_add(payload.len() as u32);
                     s.bbr
                         .on_ack(payload.len() as u32, rtt.min(u32::MAX as u64) as u32, now);
-                    let is_tls = s.proto == NetProto::Tls13 as u8 || s.tls_established || s.peer_port == 443 || s.dot_channel;
+                    let is_tls = s.proto == FabricProto::Tls13 as u8 || s.tls_established || s.peer_port == 443 || s.dot_channel;
                     let (local_p, peer_p, sq, ak) = (s.local_port, s.peer_port, s.seq_tx, s.ack_rx);
                     if is_tls {
                         handle_tls13_inbound(st, idx, payload);
@@ -951,7 +951,7 @@ fn send_dhcp_discover(st: &mut NetStackState) {
     }
 }
 
-fn populate_telemetry(st: &NetStackState, req: &mut NetSocketRequest) {
+fn populate_telemetry(st: &NetStackState, req: &mut FabricNetRequest) {
     req.local_ipv4 = st.dhcp.local_ip;
     req.gateway_ipv4 = st.dhcp.gateway_ip;
     req.dns_ipv4 = st.dhcp.dns_ip;
@@ -1134,13 +1134,13 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
 }
 
 fn transmit_socket_payload(st: &mut NetStackState, idx: usize, src: &[u8]) -> usize {
-    let len = src.len().min(ADM_NET_DATA_MAX);
-    if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use || len == 0 {
+    let len = src.len().min(ADM_FABRIC_DATA_MAX);
+    if idx >= FABRIC_MAX_CHANNELS || !st.sockets[idx].in_use || len == 0 {
         return 0;
     }
     if st.sockets[idx].tls_established {
         send_tls13_app_data(st, idx, &src[..len])
-    } else if st.sockets[idx].proto == NetProto::Udp as u8 {
+    } else if st.sockets[idx].proto == FabricProto::Udp as u8 {
         let (peer_ip, local_p, peer_p) = {
             let s = &st.sockets[idx];
             (s.peer_ip, s.local_port, s.peer_port)
@@ -1164,7 +1164,7 @@ fn transmit_socket_payload(st: &mut NetStackState, idx: usize, src: &[u8]) -> us
         } else {
             0
         }
-    } else if st.sockets[idx].proto == NetProto::Http3Quic as u8 {
+    } else if st.sockets[idx].proto == FabricProto::Http3Quic as u8 {
         let id = next_ip_id(st);
         let (peer_ip, local_p, peer_p) = {
             let s = &st.sockets[idx];
@@ -1231,13 +1231,13 @@ fn transmit_socket_payload(st: &mut NetStackState, idx: usize, src: &[u8]) -> us
 }
 
 /// Drains batched TX/Poll descriptors from the bound lock-free SPSC doorbell ring
-/// mapped at `ADM_NET_DOORBELL_VA` without per-packet syscall traps.
+/// mapped at `ADM_FABRIC_DOORBELL_VA` without per-packet syscall traps.
 fn drain_doorbell_ring(st: &mut NetStackState) -> usize {
     if st.doorbell_va == 0 {
         return 0;
     }
     let db_bounds = CheriBounds::new(
-        ADM_NET_DOORBELL_VA,
+        ADM_FABRIC_DOORBELL_VA,
         size_of::<DoorbellRingHeader>() as u64,
         CHERI_PERM_RW,
         align_of::<DoorbellRingHeader>() as u64,
@@ -1265,24 +1265,24 @@ fn drain_doorbell_ring(st: &mut NetStackState) -> usize {
             DB_OP_NET_TX | DB_OP_NET_BATCH => {
                 let idx = desc.conduit_slot as usize;
                 let off = desc.offset as usize;
-                let len = (desc.len as usize).min(ADM_NET_DATA_MAX);
-                if idx < NET_MAX_SOCKETS
+                let len = (desc.len as usize).min(ADM_FABRIC_DATA_MAX);
+                if idx < FABRIC_MAX_CHANNELS
                     && st.sockets[idx].in_use
                     && desc.data_grant_id != 0
                     && len > 0
                 {
-                    let mapped = sys_grant_map(desc.data_grant_id, ADM_NET_GRANT_VA, GRANT_PERM_READ);
+                    let mapped = ab_grant_map(desc.data_grant_id, ADM_FABRIC_GRANT_VA, GRANT_PERM_READ);
                     if mapped > 0 {
-                        let avail = (mapped as usize).min(ADM_NET_DATA_MAX);
+                        let avail = (mapped as usize).min(ADM_FABRIC_DATA_MAX);
                         if let Some(end) = off.checked_add(len) {
                             if end <= avail {
                                 let gb = CheriBounds::new(
-                                    ADM_NET_GRANT_VA,
+                                    ADM_FABRIC_GRANT_VA,
                                     avail as u64,
                                     CHERI_PERM_READ,
                                     1,
                                 );
-                                let ptr = ADM_NET_GRANT_VA.saturating_add(off as u64);
+                                let ptr = ADM_FABRIC_GRANT_VA.saturating_add(off as u64);
                                 if st.firewall.check_region(gb, ptr, len as u64, CHERI_PERM_READ) {
                                     let slice = unsafe {
                                         core::slice::from_raw_parts(ptr as *const u8, len)
@@ -1307,7 +1307,7 @@ fn drain_doorbell_ring(st: &mut NetStackState) -> usize {
     if processed > 0 {
         hdr.bump_irq_seq();
         if st.doorbell_id != 0 && hdr.needs_kick() {
-            let _ = sys_doorbell_ring(st.doorbell_id, processed as u64);
+            let _ = ab_doorbell_ring(st.doorbell_id, processed as u64);
         }
     }
     processed
@@ -1323,7 +1323,7 @@ pub extern "C" fn module_unload(ctx: *mut DriverContext) -> i64 {
     st.doorbell_id = 0;
     st.doorbell_grant_id = 0;
     let mut i = 0usize;
-    while i < NET_MAX_SOCKETS {
+    while i < FABRIC_MAX_CHANNELS {
         zero_socket_secrets(i, &mut st.sockets[i]);
         st.sockets[i] = SocketSlot::EMPTY;
         i += 1;
@@ -1355,7 +1355,7 @@ pub extern "C" fn adm_poll_cycle(_ctx: *mut DriverContext) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocketRequest) -> i64 {
+pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut FabricNetRequest) -> i64 {
     if req_ptr.is_null() {
         return -4;
     }
@@ -1366,14 +1366,14 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     // CHERI spatial alignment & null-page guard on request struct.
     let req_bounds = CheriBounds::new(
         req_ptr as u64,
-        core::mem::size_of::<NetSocketRequest>() as u64,
+        core::mem::size_of::<FabricNetRequest>() as u64,
         CHERI_PERM_RW,
-        core::mem::align_of::<NetSocketRequest>() as u64,
+        core::mem::align_of::<FabricNetRequest>() as u64,
     );
     if !st.firewall.check_region(
         req_bounds,
         req_ptr as u64,
-        core::mem::size_of::<NetSocketRequest>() as u64,
+        core::mem::size_of::<FabricNetRequest>() as u64,
         CHERI_PERM_RW,
     ) {
         return -14;
@@ -1393,9 +1393,9 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     let need_right = ZeroTrustFirewall::required_right_for_op(req.op);
     let app_id = st.firewall.default_app_id;
     let check_port = match req.op {
-        x if x == NetSocketOp::Connect as u32
-            || x == NetSocketOp::HttpFetch as u32
-            || x == NetSocketOp::TlsHandshake as u32 =>
+        x if x == FabricNetOp::Connect as u32
+            || x == FabricNetOp::HttpFetch as u32
+            || x == FabricNetOp::TlsHandshake as u32 =>
         {
             req.port
         }
@@ -1403,12 +1403,12 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     };
     if !matches!(
         req.op,
-        x if x == NetSocketOp::Open as u32
-            || x == NetSocketOp::Recv as u32
-            || x == NetSocketOp::Poll as u32
-            || x == NetSocketOp::Close as u32
-            || x == NetSocketOp::Netstat as u32
-            || x == NetSocketOp::BindDoorbell as u32
+        x if x == FabricNetOp::Open as u32
+            || x == FabricNetOp::Recv as u32
+            || x == FabricNetOp::Poll as u32
+            || x == FabricNetOp::Close as u32
+            || x == FabricNetOp::Netstat as u32
+            || x == FabricNetOp::BindDoorbell as u32
     ) && !st.firewall.authorize(app_id, need_right, check_port, now)
     {
         req.status_code = -1;
@@ -1418,10 +1418,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     }
 
     // Optional zero-copy capability grant mapping (`.aep` <-> `netstack.adm`).
-    // When `NET_REQ_FLAG_ZERO_COPY_GRANT` is set, `req.data_ptr` carries the `grant_id`,
-    // which we map directly into `ADM_NET_GRANT_VA` without a 16 KiB bounce copy.
-    let active_grant_id: u64 = if req.op != NetSocketOp::BindDoorbell as u32
-        && (req.flags & NET_REQ_FLAG_ZERO_COPY_GRANT) != 0
+    // When `FABRIC_REQ_FLAG_ZERO_COPY_GRANT` is set, `req.data_ptr` carries the `grant_id`,
+    // which we map directly into `ADM_FABRIC_GRANT_VA` without a 16 KiB bounce copy.
+    let active_grant_id: u64 = if req.op != FabricNetOp::BindDoorbell as u32
+        && (req.flags & FABRIC_REQ_FLAG_ZERO_COPY_GRANT) != 0
         && req.data_ptr != 0
     {
         req.data_ptr
@@ -1429,28 +1429,28 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
         0
     };
     let grant_mapped_bytes: usize = if active_grant_id != 0 {
-        let req_perms = if req.op == NetSocketOp::Send as u32 {
+        let req_perms = if req.op == FabricNetOp::Send as u32 {
             GRANT_PERM_READ
         } else {
             GRANT_PERM_RW
         };
-        let mapped = sys_grant_map(active_grant_id, ADM_NET_GRANT_VA, req_perms);
+        let mapped = ab_grant_map(active_grant_id, ADM_FABRIC_GRANT_VA, req_perms);
         if mapped <= 0 {
             req.status_code = -14;
             req.set_summary(b"Denied: Zero-copy grant map failed");
             populate_telemetry(st, req);
             return -14;
         }
-        req.data_ptr = ADM_NET_GRANT_VA;
-        (mapped as usize).min(ADM_NET_DATA_MAX)
+        req.data_ptr = ADM_FABRIC_GRANT_VA;
+        (mapped as usize).min(ADM_FABRIC_DATA_MAX)
     } else {
         0
     };
     let grant_bounds: Option<CheriBounds> = if grant_mapped_bytes > 0 {
         Some(CheriBounds::new(
-            ADM_NET_GRANT_VA,
+            ADM_FABRIC_GRANT_VA,
             grant_mapped_bytes as u64,
-            if req.op == NetSocketOp::Send as u32 {
+            if req.op == FabricNetOp::Send as u32 {
                 CHERI_PERM_READ
             } else {
                 CHERI_PERM_RW
@@ -1462,10 +1462,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
     };
 
     let rc: i64 = match req.op {
-        x if x == NetSocketOp::Open as u32 => {
+        x if x == FabricNetOp::Open as u32 => {
             let mut found = None;
             let mut i = 0usize;
-            while i < NET_MAX_SOCKETS {
+            while i < FABRIC_MAX_CHANNELS {
                 if !st.sockets[i].in_use {
                     zero_socket_secrets(i, &mut st.sockets[i]);
                     st.sockets[i] = SocketSlot::EMPTY;
@@ -1489,9 +1489,9 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::Connect as u32 => {
+        x if x == FabricNetOp::Connect as u32 => {
             let idx = req.conduit_slot as usize;
-            if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
+            if idx >= FABRIC_MAX_CHANNELS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
             } else {
@@ -1507,7 +1507,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                 if peer_ip == [0; 4] && !host.is_empty() {
                     if let Some(ip) = resolve_host_ipv4(st, host) {
                         peer_ip = ip;
-                        req.peer_ip = NetIpAddr::v4(ip[0], ip[1], ip[2], ip[3]);
+                        req.peer_ip = FabricIpAddr::v4(ip[0], ip[1], ip[2], ip[3]);
                     }
                 }
                 if peer_ip == [0; 4] {
@@ -1577,9 +1577,9 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::TlsHandshake as u32 => {
+        x if x == FabricNetOp::TlsHandshake as u32 => {
             let idx = req.conduit_slot as usize;
-            if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
+            if idx >= FABRIC_MAX_CHANNELS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
             } else if start_hybrid_tls13_handshake(st, idx) {
@@ -1607,10 +1607,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::Send as u32 => {
+        x if x == FabricNetOp::Send as u32 => {
             let idx = req.conduit_slot as usize;
-            let len = (req.data_len as usize).min(ADM_NET_DATA_MAX);
-            if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
+            let len = (req.data_len as usize).min(ADM_FABRIC_DATA_MAX);
+            if idx >= FABRIC_MAX_CHANNELS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
             } else if !match grant_bounds {
@@ -1633,10 +1633,10 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::Recv as u32 => {
+        x if x == FabricNetOp::Recv as u32 => {
             let idx = req.conduit_slot as usize;
-            let cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX);
-            if idx >= NET_MAX_SOCKETS || !st.sockets[idx].in_use {
+            let cap = (req.data_cap as usize).min(ADM_FABRIC_DATA_MAX);
+            if idx >= FABRIC_MAX_CHANNELS || !st.sockets[idx].in_use {
                 req.status_code = -2;
                 -2
             } else if !match grant_bounds {
@@ -1668,14 +1668,14 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::Poll as u32 => {
+        x if x == FabricNetOp::Poll as u32 => {
             req.status_code = 0;
             0
         }
 
-        x if x == NetSocketOp::Close as u32 => {
+        x if x == FabricNetOp::Close as u32 => {
             let idx = req.conduit_slot as usize;
-            if idx < NET_MAX_SOCKETS && st.sockets[idx].in_use {
+            if idx < FABRIC_MAX_CHANNELS && st.sockets[idx].in_use {
                 if st.sockets[idx].tcp_state == TcpConnState::Established {
                     let (peer_ip, local_p, peer_p, sq, ak) = {
                         let s = &st.sockets[idx];
@@ -1710,25 +1710,25 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             0
         }
 
-        x if x == NetSocketOp::DnsResolve as u32 => {
+        x if x == FabricNetOp::DnsResolve as u32 => {
             let host = req.host_bytes();
             if let Some(ip) = resolve_host_ipv4(st, host) {
-                req.peer_ip = NetIpAddr::v4(ip[0], ip[1], ip[2], ip[3]);
+                req.peer_ip = FabricIpAddr::v4(ip[0], ip[1], ip[2], ip[3]);
                 req.status_code = 0;
                 req.set_summary(b"Resolved via DoT/853 + LRU DNS cache");
                 0
             } else {
-                req.peer_ip = NetIpAddr::ZERO_V4;
+                req.peer_ip = FabricIpAddr::ZERO_V4;
                 req.status_code = -1;
                 req.set_summary(b"DNS query pending/unresolved");
                 -1
             }
         }
 
-        x if x == NetSocketOp::Ping as u32 => {
+        x if x == FabricNetOp::Ping as u32 => {
             let host = req.host_bytes();
             let target_ip = resolve_host_ipv4(st, host).unwrap_or(st.dhcp.gateway_ip);
-            req.peer_ip = NetIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+            req.peer_ip = FabricIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
             let dst_mac = lookup_arp_mac(st, target_ip);
             let id = next_ip_id(st);
             let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_SCRATCH) };
@@ -1761,7 +1761,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::HttpFetch as u32 => {
+        x if x == FabricNetOp::HttpFetch as u32 => {
             let mut host_copy = [0u8; 256];
             let host_copy_len = {
                 let h = req.host_bytes();
@@ -1780,13 +1780,13 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             let path = &path_copy[..path_copy_len];
             let port = if req.port == 0 { 443 } else { req.port };
             let target_ip = resolve_host_ipv4(st, host).unwrap_or([0; 4]);
-            req.peer_ip = NetIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
+            req.peer_ip = FabricIpAddr::v4(target_ip[0], target_ip[1], target_ip[2], target_ip[3]);
             if target_ip == [0; 4] {
                 req.status_code = -3;
                 req.set_summary(b"DNS unresolved for HttpFetch");
                 -3
             } else {
-                let cap = (req.data_cap as usize).min(ADM_NET_DATA_MAX);
+                let cap = (req.data_cap as usize).min(ADM_FABRIC_DATA_MAX);
                 if !st.firewall.check_data_window(req.data_ptr, cap, CHERI_PERM_WRITE) {
                     req.status_code = -14;
                     -14
@@ -1794,7 +1794,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     // Use a dedicated ephemeral socket slot for HTTP/HTTPS fetch.
                     let mut chosen = 0usize;
                     let mut i = 0usize;
-                    while i < NET_MAX_SOCKETS {
+                    while i < FABRIC_MAX_CHANNELS {
                         if !st.sockets[i].in_use {
                             chosen = i;
                             break;
@@ -1811,9 +1811,9 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                     st.sockets[chosen].host[..hlen].copy_from_slice(&host[..hlen]);
                     st.sockets[chosen].host_len = hlen as u8;
                     st.sockets[chosen].proto = if port == 443 {
-                        NetProto::Tls13 as u8
+                        FabricProto::Tls13 as u8
                     } else {
-                        NetProto::Http1 as u8
+                        FabricProto::Http1 as u8
                     };
 
                     let mut cbuf = [0u8; 16];
@@ -1929,7 +1929,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::Netstat as u32 => {
+        x if x == FabricNetOp::Netstat as u32 => {
             req.status_code = 0;
             req.set_summary(
                 b"DMA 128x2KB | 64-burst NAPI | DoT/LRU DNS | TFO+BBR+SYNcookie | PQC TLS1.3 | CHERI FW",
@@ -1937,7 +1937,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             0
         }
 
-        x if x == NetSocketOp::DhcpRenew as u32 => {
+        x if x == FabricNetOp::DhcpRenew as u32 => {
             send_dhcp_discover(st);
             let mut spin = 0usize;
             while spin < 48 && !st.dhcp.is_bound() {
@@ -1953,8 +1953,8 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             0
         }
 
-        x if x == NetSocketOp::BridgeFrame as u32 => {
-            let len = (req.data_len as usize).min(ADM_NET_DATA_MAX);
+        x if x == FabricNetOp::BridgeFrame as u32 => {
+            let len = (req.data_len as usize).min(ADM_FABRIC_DATA_MAX);
             if len < 16 || !st.firewall.check_data_window(req.data_ptr, len, CHERI_PERM_READ) {
                 req.status_code = -14;
                 -14
@@ -1973,40 +1973,40 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
             }
         }
 
-        x if x == NetSocketOp::BindDoorbell as u32 => {
+        x if x == FabricNetOp::BindDoorbell as u32 => {
             let db_grant_id = req.data_ptr;
-            if db_grant_id == 0 || (req.flags & NET_REQ_FLAG_DOORBELL_RING) == 0 {
+            if db_grant_id == 0 || (req.flags & FABRIC_REQ_FLAG_DOORBELL_RING) == 0 {
                 req.status_code = -4;
                 -4
             } else {
-                let mapped = sys_grant_map(db_grant_id, ADM_NET_DOORBELL_VA, GRANT_PERM_RW);
+                let mapped = ab_grant_map(db_grant_id, ADM_FABRIC_DOORBELL_VA, GRANT_PERM_RW);
                 if mapped < (size_of::<DoorbellRingHeader>() as i64) {
                     req.status_code = -14;
                     req.set_summary(b"Denied: Async doorbell grant map failed");
                     -14
                 } else {
                     let db_bounds = CheriBounds::new(
-                        ADM_NET_DOORBELL_VA,
+                        ADM_FABRIC_DOORBELL_VA,
                         mapped as u64,
                         CHERI_PERM_RW,
                         align_of::<DoorbellRingHeader>() as u64,
                     );
                     if !st.firewall.check_region(
                         db_bounds,
-                        ADM_NET_DOORBELL_VA,
+                        ADM_FABRIC_DOORBELL_VA,
                         size_of::<DoorbellRingHeader>() as u64,
                         CHERI_PERM_RW,
                     ) {
                         req.status_code = -14;
                         -14
                     } else {
-                        let hdr = unsafe { &*(ADM_NET_DOORBELL_VA as *const DoorbellRingHeader) };
+                        let hdr = unsafe { &*(ADM_FABRIC_DOORBELL_VA as *const DoorbellRingHeader) };
                         if !hdr.is_valid() {
                             req.status_code = -9;
                             req.set_summary(b"Invalid DoorbellRingHeader magic");
                             -9
                         } else {
-                            st.doorbell_va = ADM_NET_DOORBELL_VA;
+                            st.doorbell_va = ADM_FABRIC_DOORBELL_VA;
                             st.doorbell_id = if hdr.doorbell_id != 0 {
                                 hdr.doorbell_id
                             } else if req.conduit_slot > 0 {
@@ -2018,7 +2018,7 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut NetSocket
                             let drained = drain_doorbell_ring(st);
                             req.bytes_transferred = drained as u32;
                             req.status_code = 0;
-                            req.set_summary(b"Async SPSC Doorbell Ring bound at ADM_NET_DOORBELL_VA");
+                            req.set_summary(b"Async SPSC Doorbell Ring bound at ADM_FABRIC_DOORBELL_VA");
                             0
                         }
                     }

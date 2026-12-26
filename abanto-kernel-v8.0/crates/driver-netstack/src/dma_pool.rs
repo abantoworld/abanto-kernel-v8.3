@@ -5,7 +5,7 @@
 //! 64-packet batch burst RX/TX (`pump_rx_frames`).
 
 use abanto_abi::net_ring::{AsutraNetRing, MAX_ETH_FRAME_BYTES};
-use abanto_abi::syscall::sys_net_kick;
+use abanto_abi::sovereign_call::ab_net_kick;
 
 pub const ZERO_COPY_POOL_SLOTS: usize = 128;
 pub const ZERO_COPY_SLOT_BYTES: usize = 2048;
@@ -214,7 +214,7 @@ impl ZeroCopyPacketPool {
         if sent > 0 {
             self.tx_burst_total = self.tx_burst_total.wrapping_add(sent as u64);
             if net_ring_cap != 0 {
-                let _ = sys_net_kick(net_ring_cap);
+                let _ = ab_net_kick(net_ring_cap);
             }
         }
         sent

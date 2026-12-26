@@ -12,3 +12,6 @@ name = "abanto-bios-boot"
 path = "src/main.rs"
 test = false
 bench = false
+
+[lints]
+workspace = true

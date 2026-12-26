@@ -11,14 +11,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use abanto_abi::module_lifecycle::DriverContext;
-use abanto_abi::syscall::{sys_console_write, sys_exit};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use abanto_sdk::{register_service, resolve_service, SVC_BLOCK_ATA_AHCI, SVC_FS_ABANTOFS, SVC_POWER_ACPI};
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -54,7 +54,7 @@ static mut SETUP_STATE: DiskSetupState = DiskSetupState {
 #[inline]
 fn log(console_cap: u64, msg: &[u8]) {
     if console_cap != 0 {
-        let _ = sys_console_write(console_cap, msg);
+        let _ = ab_console_write(console_cap, msg);
     }
 }
 

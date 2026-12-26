@@ -23,7 +23,7 @@ use abanto_sdk::pqc_aep::zeroize_bytes;
 static mut ADM_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
 
 /// Isolated zero-heap static `.bss` buffer holding a kernel-compatible flat `ADM8` v1 image
-/// (32-byte `AdmModuleHeader` + unlocked code payload with `ADMS` stripped) for `sys_module_install`.
+/// (32-byte `AdmModuleHeader` + unlocked code payload with `ADMS` stripped) for `ab_module_install`.
 static mut ADM_KERNEL_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES] = [0; 32 + MAX_VFS_IO_BYTES];
 
 /// Verified metadata extracted from an authentic `ADM8` v2 driver package.

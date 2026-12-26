@@ -31,6 +31,9 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["ABANTO Systems Architecture"]
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus)'] }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

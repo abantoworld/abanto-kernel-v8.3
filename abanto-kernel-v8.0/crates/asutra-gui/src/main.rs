@@ -24,10 +24,7 @@ use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::capability::{CapabilityKind, CapabilityToken};
 use abanto_abi::handoff::{BootHandoffBlock, ProcessRole};
 use abanto_abi::input_ring::AsutraInputRing;
-use abanto_abi::syscall::{
-    sys_console_write, sys_exit, sys_gpu_submit, sys_input_poll, sys_ipc_recv, sys_query_clock,
-    sys_yield,
-};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_gpu_submit, ab_input_poll, ab_ipc_recv, ab_query_clock, ab_yield};
 use ::core::panic::PanicInfo;
 use ::core::sync::atomic::Ordering;
 
@@ -47,7 +44,7 @@ use crate::window::{WindowKind, WindowManager};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(201);
+    ab_exit(201);
 }
 
 fn find_cap_token(handoff: &BootHandoffBlock, kind: CapabilityKind) -> Option<CapabilityToken> {
@@ -66,11 +63,11 @@ static mut WM_STORAGE: Option<WindowManager> = None;
 #[no_mangle]
 pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     if handoff_ptr.is_null() {
-        sys_exit(1);
+        ab_exit(1);
     }
     let handoff = unsafe { &*handoff_ptr };
     if !handoff.is_compatible() || handoff.role != ProcessRole::AsutraGui {
-        sys_exit(2);
+        ab_exit(2);
     }
 
     let console_cap = find_cap_token(handoff, CapabilityKind::ConsolePort)
@@ -80,14 +77,14 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let input_cap = find_cap_token(handoff, CapabilityKind::InputEventRing);
     let mod_cap = find_cap_token(handoff, CapabilityKind::ModuleManager).map(|c| c.handle);
     let power_cap = find_cap_token(handoff, CapabilityKind::PowerControl).map(|c| c.handle);
-    let net_sock_cap = find_cap_token(handoff, CapabilityKind::NetSocketEndpoint).map(|c| c.handle);
-    let fs_cap = find_cap_token(handoff, CapabilityKind::FsVfsEndpoint)
+    let net_sock_cap = find_cap_token(handoff, CapabilityKind::FabricEndpoint).map(|c| c.handle);
+    let fs_cap = find_cap_token(handoff, CapabilityKind::StorageEndpoint)
         .map(|c| c.handle)
         .unwrap_or(0);
     let gdi_cap = find_cap_token(handoff, CapabilityKind::GdiDevice).map(|c| c.handle);
 
     let ring_cap = find_cap_token(handoff, CapabilityKind::GpuCommandRing).unwrap_or_else(|| {
-        let _ = sys_console_write(console_cap, b"[ASUTRA-GUI] Warning: Missing GpuCommandRing capability, allocating fallback ring token.\n");
+        let _ = ab_console_write(console_cap, b"[ASUTRA-GUI] Warning: Missing GpuCommandRing capability, allocating fallback ring token.\n");
         CapabilityToken {
             handle: 0xFF,
             kind: CapabilityKind::GpuCommandRing,
@@ -121,18 +118,18 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     if gdi.init_session(w as u32, h as u32) {
         gdi.subscribe_events();
         if gdi.is_virtio_gpu() {
-            let _ = sys_console_write(
+            let _ = ab_console_write(
                 console_cap,
                 b"[ASUTRA-GUI] GDI v1.0 online: VirtIO-GPU scanout + hardware cursor.\n",
             );
         } else {
-            let _ = sys_console_write(
+            let _ = ab_console_write(
                 console_cap,
                 b"[ASUTRA-GUI] GDI v1.0 online: UEFI GOP/AVX2 modular compositor.\n",
             );
         }
     } else {
-        let _ = sys_console_write(
+        let _ = ab_console_write(
             console_cap,
             b"[ASUTRA-GUI] Aero Glass Desktop Engine online (ASBC ring compositor).\n",
         );
@@ -146,7 +143,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(1, &header_shader));
     let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(2, &soft_shader));
     let _ = gpu_ring.try_push(&AsutraGpuCommand::upload_shader(3, &flat_shader));
-    let _ = sys_gpu_submit(ring_cap.handle);
+    let _ = ab_gpu_submit(ring_cap.handle);
 
     let wm: &mut WindowManager = unsafe {
         let slot = &mut *::core::ptr::addr_of_mut!(WM_STORAGE);
@@ -185,7 +182,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         force_full_redraw = false;
 
         if let Some(ipc) = ipc_cap {
-            if sys_ipc_recv(ipc, &mut ipc_buf) > 0 {
+            if ab_ipc_recv(ipc, &mut ipc_buf) > 0 {
                 refresh_adm_state(mod_cap);
                 let _ = volume.refresh_status();
                 wm.damage.mark_full();
@@ -199,7 +196,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         }
 
         if let Some(icap) = input_cap {
-            let _ = sys_input_poll(icap.handle);
+            let _ = ab_input_poll(icap.handle);
         }
 
         let batch = drain_and_coalesce_input(input_ring, &mut input_cursor, prev_buttons, w, h);
@@ -215,7 +212,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         let buttons_changed = buttons != prev_buttons;
         prev_buttons = buttons;
 
-        let clock_ticks = sys_query_clock();
+        let clock_ticks = ab_query_clock();
 
         let was_other_drag = wm.dragging_icon.is_some()
             || wm.resizing_win.is_some()
@@ -279,7 +276,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 clock_ticks,
                 frame_idx,
             );
-            let _ = sys_gpu_submit(ring_cap.handle);
+            let _ = ab_gpu_submit(ring_cap.handle);
             frame_idx = frame_idx.wrapping_add(1);
         } else if (cursor_moved || cursor_shape_changed) && !gdi.has_hw_cursor() {
             // GOP software cursor fast path: restore old 12x16 patch and draw only new cursor tiles
@@ -291,7 +288,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
                 cursor_shape,
             ));
             canvas.push(AsutraGpuCommand::present_flip(frame_idx + 1));
-            let _ = sys_gpu_submit(ring_cap.handle);
+            let _ = ab_gpu_submit(ring_cap.handle);
         }
 
         let poll_gdi_events = scene_dirty || (loop_idx % 60 == 0);
@@ -317,6 +314,6 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         prev_cursor_shape = cursor_shape;
         prev_hover_target = hover_target;
         loop_idx = loop_idx.wrapping_add(1);
-        sys_yield();
+        ab_yield();
     }
 }

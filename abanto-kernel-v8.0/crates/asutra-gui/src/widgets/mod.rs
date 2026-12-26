@@ -17,9 +17,7 @@ use abanto_abi::module_lifecycle::{
     AdmModuleListResponse, POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
     URI_USERS_APPDATA_ROOT, URI_USERS_ROOT,
 };
-use abanto_abi::syscall::{
-    sys_module_catalog, sys_module_install, sys_module_list, sys_package_run, sys_power_control,
-};
+use abanto_abi::sovereign_call::{ab_module_catalog, ab_module_install, ab_module_list, ab_package_run, ab_power_control};
 
 use crate::core::{GuiVfsClient, MAX_VFS_IO_BYTES};
 use crate::window::{win_ref, IconAction, WindowKind, WindowManager};
@@ -44,8 +42,8 @@ pub fn refresh_adm_state(mod_cap: Option<u64>) {
     unsafe {
         let active = &mut *core::ptr::addr_of_mut!(ACTIVE_LIST);
         let cat = &mut *core::ptr::addr_of_mut!(CATALOG_LIST);
-        let _ = sys_module_list(mc, active);
-        let _ = sys_module_catalog(mc, cat);
+        let _ = ab_module_list(mc, active);
+        let _ = ab_module_catalog(mc, cat);
     }
 }
 
@@ -157,15 +155,15 @@ pub fn launch_chrome_window(
         let app_uri = b"abanto://apps/chrome.aep";
         let local_len = volume.cat(app_uri, scratch).ok().filter(|&n| n >= 32);
         let req = AdmLifecycleRequest::from_path(b"chrome", app_uri, local_len.map(|n| &scratch[..n]));
-        if sys_package_run(mc, &req) < 0 {
+        if ab_package_run(mc, &req) < 0 {
             let sample_uri = b"abanto://samples/chrome.aep";
             let slen = volume.cat(sample_uri, scratch).ok().filter(|&n| n >= 32);
             if slen.is_some() || is_pkg_in_catalog_cache(sample_uri) {
                 let ireq = AdmLifecycleRequest::from_path(b"chrome", sample_uri, slen.map(|n| &scratch[..n]));
-                if sys_module_install(mc, &ireq) >= 0 {
+                if ab_module_install(mc, &ireq) >= 0 {
                     ensure_app_sandbox_dirs(b"chrome", slen, scratch, volume);
                     let rreq = AdmLifecycleRequest::from_path(b"chrome", app_uri, None);
-                    let _ = sys_package_run(mc, &rreq);
+                    let _ = ab_package_run(mc, &rreq);
                 }
             }
         }
@@ -204,7 +202,7 @@ pub fn launch_aep_by_name(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
         let local_len = volume.cat(uri, scratch).ok().filter(|&n| n >= 32);
         let req = AdmLifecycleRequest::from_path(name, uri, local_len.map(|n| &scratch[..n]));
-        let rc = sys_package_run(mc, &req);
+        let rc = ab_package_run(mc, &req);
         if rc < 0 {
             let mut fallback = [0u8; 96];
             let plen = copy_sample_aep_uri(name, &mut fallback);
@@ -213,10 +211,10 @@ pub fn launch_aep_by_name(
                 let slen = volume.cat(sample_uri, scratch).ok().filter(|&n| n >= 32);
                 if slen.is_some() || is_pkg_in_catalog_cache(sample_uri) {
                     let ireq = AdmLifecycleRequest::from_path(name, sample_uri, slen.map(|n| &scratch[..n]));
-                    if sys_module_install(mc, &ireq) >= 0 {
+                    if ab_module_install(mc, &ireq) >= 0 {
                         ensure_app_sandbox_dirs(name, slen, scratch, volume);
                         let rreq = AdmLifecycleRequest::from_path(name, uri, None);
-                        let _ = sys_package_run(mc, &rreq);
+                        let _ = ab_package_run(mc, &rreq);
                     }
                 }
             }
@@ -279,7 +277,7 @@ pub fn dispatch_power_action(
         return;
     };
     let _ = volume.refresh_status();
-    let res = sys_power_control(pc, mode);
+    let res = ab_power_control(pc, mode);
     if res < 0 {
         wm.set_tray_status(b"Install acpi_power.adm first");
     } else if mode == POWER_MODE_SLEEP {

@@ -3,7 +3,7 @@
 //! Zero-dependency `#![no_std]` UEFI PE32+ application targeting `x86_64-unknown-uefi`.
 //! Reads `\boot\abanto-kernel.akb`, `\boot\abanto-os.aos`, and `\boot\asutra-gui.aui`
 //! from the GPT FAT32 ESP, captures GOP framebuffer, ACPI RSDP, and UEFI Memory Map,
-//! constructs HHDM + Higher-Half AKB8 page tables, populates `.limine_requests`,
+//! constructs HHDM + Higher-Half AKB8 page tables, populates `ABANTO-BOOT v1 handoff (RDI)`,
 //! and hands off directly to `abanto-kernel.akb`.
 
 #![no_std]
@@ -949,7 +949,7 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
 
     let kstack = HHDM_BASE + pool.alloc_pages(16) + 16 * 4096;
 
-    // Populate `.limine_requests`
+    // Populate `ABANTO-BOOT v1 handoff (RDI)`
     let scan_end = (virt_min + 64 * 1024).min(virt_max);
     let mut scan = virt_min;
     while scan + 48 <= scan_end {

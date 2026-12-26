@@ -13,14 +13,14 @@
 
 use abanto_abi::gdi::{GdiBackendKind, GdiRequest, GdiStatus, ADM_GDI_DATA_MAX};
 use abanto_abi::module_lifecycle::DriverContext;
-use abanto_abi::syscall::{sys_console_write, sys_exit};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 use driver_asutra_gpu::device::GdiDeviceState;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -33,7 +33,7 @@ static mut GPU_STATE: GdiDeviceState = GdiDeviceState::EMPTY;
 
 fn log_console(ctx: &DriverContext, msg: &[u8]) {
     if ctx.console_cap.is_valid() {
-        let _ = sys_console_write(ctx.console_cap.handle, msg);
+        let _ = ab_console_write(ctx.console_cap.handle, msg);
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! Enables booting `build/abanto.img` directly under QEMU `-machine pc -vga std -smp 4`
 //! as well as legacy BIOS systems, while preserving full GPT/UEFI compatibility.
-//! Populates `.limine_requests` in `abanto-kernel.akb` (HHDM, Memmap from E820,
+//! Populates `ABANTO-BOOT v1 handoff (RDI)` in `abanto-kernel.akb` (HHDM, Memmap from E820,
 //! Framebuffer from VBE LFB, ACPI RSDP, Modules `abanto-os.aos` & `asutra-gui.aui`,
 //! and Multi-Core SMP AP wakeup via ACPI MADT + INIT-SIPI-SIPI).
 
@@ -709,7 +709,7 @@ struct VbeBootInfo {
     bpp: u32,
 }
 
-// Limine protocol response structs matching `abanto-kernel/src/boot/limine.rs`
+// ABANTO-BOOT v1 handoff structs matching `abanto-abi/src/boot_handoff.rs`
 #[repr(C)]
 struct LimineHhdmResp {
     revision: u64,
@@ -1747,7 +1747,7 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     });
     let mm_resp_va = HHDM_BASE + mm_resp as u64;
 
-    // Patch `.limine_requests` in loaded kernel virtual memory
+    // Patch `ABANTO-BOOT v1 handoff (RDI)` in loaded kernel virtual memory
     let scan_end = (virt_min + 64 * 1024).min(virt_max);
     let mut scan = virt_min;
     while scan + 48 <= scan_end {

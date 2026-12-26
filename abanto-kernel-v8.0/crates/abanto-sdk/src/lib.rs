@@ -48,11 +48,7 @@ pub use abanto_abi::module_lifecycle::{
     ADM_MAGIC, ADM_VERSION, AEP_MAGIC, AEP_VERSION, PKG_KIND_ADM, PKG_KIND_AEP, PKG_KIND_UNKNOWN,
     POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
 };
-pub use abanto_abi::syscall::{
-    sys_console_write, sys_doorbell_register, sys_doorbell_ring, sys_exit, sys_gdi_dispatch,
-    sys_gpu_submit, sys_grant_create, sys_grant_map, sys_grant_revoke, sys_ipc_recv, sys_ipc_send,
-    sys_power_control, sys_vfs_dispatch, SyscallError,
-};
+pub use abanto_abi::sovereign_call::{ab_console_write, ab_doorbell_register, ab_doorbell_ring, ab_exit, ab_gdi_dispatch, ab_gpu_submit, ab_grant_create, ab_grant_map, ab_grant_revoke, ab_ipc_recv, ab_ipc_send, ab_power_control, ab_vfs_dispatch, KernelVerdict};
 pub use abanto_abi::ABANTO_ABI_MAGIC;
 
 /// Sentinel header ID indicating `abanto-os.aos` should dynamically assign a runtime ID (`>= 1000`).
@@ -641,7 +637,7 @@ impl SdkGdiClient {
         if self.gdi_cap == 0 {
             return SdkError::MissingCapability as i64;
         }
-        sys_gdi_dispatch(self.gdi_cap, req, sideband)
+        ab_gdi_dispatch(self.gdi_cap, req, sideband)
     }
 
     pub fn push_window_panel(
@@ -669,11 +665,11 @@ impl SdkGdiClient {
             6,
             240,
         ));
-        sys_gpu_submit(gpu_cap)
+        ab_gpu_submit(gpu_cap)
     }
 }
 
-/// Thin zero-heap VFS client wrapper routing `abanto://` / `usb0://` ops through `sys_vfs_dispatch`.
+/// Thin zero-heap VFS client wrapper routing `abanto://` / `usb0://` ops through `ab_vfs_dispatch`.
 #[derive(Copy, Clone)]
 pub struct SdkVfsClient {
     pub fs_cap: u64,
@@ -689,7 +685,7 @@ impl SdkVfsClient {
             return Err(SdkError::MissingCapability as i64);
         }
         let mut req = VfsOpRequest::new(VfsOpKind::Status, URI_ABANTO_ROOT, b"");
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc < 0 {
             Err(rc)
         } else {
@@ -702,12 +698,12 @@ impl SdkVfsClient {
             return Err(SdkError::MissingCapability as i64);
         }
         if AbantoUri::parse(uri).is_err() {
-            return Err(SyscallError::InvalidUriScheme as i64);
+            return Err(KernelVerdict::ArtifactRejected as i64);
         }
         let mut req = VfsOpRequest::new(VfsOpKind::Cat, uri, b"");
         req.data_ptr = out.as_mut_ptr() as u64;
         req.data_cap = out.len() as u32;
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc < 0 {
             Err(rc)
         } else {
@@ -720,13 +716,13 @@ impl SdkVfsClient {
             return Err(SdkError::MissingCapability as i64);
         }
         if AbantoUri::parse(uri).is_err() {
-            return Err(SyscallError::InvalidUriScheme as i64);
+            return Err(KernelVerdict::ArtifactRejected as i64);
         }
         let mut req = VfsOpRequest::new(VfsOpKind::Write, uri, b"");
         req.data_ptr = data.as_ptr() as u64;
         req.data_len = data.len() as u32;
         req.data_cap = data.len() as u32;
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc < 0 {
             Err(rc)
         } else {
@@ -741,7 +737,7 @@ impl SdkVfsClient {
         let mut req = VfsOpRequest::new(VfsOpKind::Format, URI_ABANTO_ROOT, disk);
         req.data_ptr = out.as_mut_ptr() as u64;
         req.data_cap = out.len() as u32;
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc < 0 {
             Err(rc)
         } else {
@@ -756,7 +752,7 @@ impl SdkVfsClient {
         let mut req = VfsOpRequest::new(VfsOpKind::VerifyDisk, URI_ABANTO_ROOT, disk);
         req.data_ptr = out.as_mut_ptr() as u64;
         req.data_cap = out.len() as u32;
-        let rc = sys_vfs_dispatch(self.fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(self.fs_cap, &mut req);
         if rc < 0 {
             Err(rc)
         } else {
@@ -771,7 +767,7 @@ pub fn sdk_ipc_send(endpoint_cap: u64, msg: &[u8]) -> i64 {
     if endpoint_cap == 0 {
         return SdkError::MissingCapability as i64;
     }
-    sys_ipc_send(endpoint_cap, msg)
+    ab_ipc_send(endpoint_cap, msg)
 }
 
 /// Zero-heap IPC receive wrapper.
@@ -780,7 +776,7 @@ pub fn sdk_ipc_recv(endpoint_cap: u64, buf: &mut [u8]) -> i64 {
     if endpoint_cap == 0 {
         return SdkError::MissingCapability as i64;
     }
-    sys_ipc_recv(endpoint_cap, buf)
+    ab_ipc_recv(endpoint_cap, buf)
 }
 
 /// Triggers a system power transition after verifying the `"power.acpi"` service is registered.
@@ -791,7 +787,7 @@ pub fn sdk_power_control(power_cap: u64, mode: u64) -> i64 {
     if resolved_cap == 0 {
         return SdkError::NotFound as i64;
     }
-    sys_power_control(resolved_cap, mode)
+    ab_power_control(resolved_cap, mode)
 }
 
 /// Requests a clean system reboot via the `"power.acpi"` service.

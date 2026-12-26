@@ -12,13 +12,13 @@
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand};
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_gpu_submit};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_gpu_submit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 #[used]
@@ -101,19 +101,19 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
                     b"AppData: abanto://users/appdata/videoplayer/",
                 ));
             }
-            let _ = sys_gpu_submit(a.gpu_ring_cap.handle);
+            let _ = ab_gpu_submit(a.gpu_ring_cap.handle);
             a.status_flags |= 0x2;
         }
     }
 
     if appdata_ready {
         a.status_flags |= 0x4;
-        let _ = sys_console_write(
+        let _ = ab_console_write(
             a.console_cap.handle,
             b"[AEP:videoplayer] Sandbox Cap: RW ONLY abanto://users/appdata/videoplayer/ (other folders blocked).\n",
         );
     } else {
-        let _ = sys_console_write(
+        let _ = ab_console_write(
             a.console_cap.handle,
             b"[AEP:videoplayer] app_main() running in Zero-HW Ring-3 sandbox (no AppData cap).\n",
         );
@@ -132,7 +132,7 @@ pub extern "C" fn app_close(ctx: *mut AppContext) -> i64 {
     if a.user_heap_vaddr != 0 && a.user_heap_bytes >= 8 {
         unsafe { core::ptr::write_volatile(a.user_heap_vaddr as *mut u64, 0) };
     }
-    let _ = sys_console_write(
+    let _ = ab_console_write(
         a.console_cap.handle,
         b"[AEP:videoplayer] app_close() released window & user heap.\n",
     );

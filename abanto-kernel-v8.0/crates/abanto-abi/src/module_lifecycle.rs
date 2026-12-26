@@ -4,15 +4,15 @@
 //! - 32-byte custom `AdmModuleHeader` (`b"ADM8"`) for Ring-3 hardware drivers (MMIO/DMA/IRQ)
 //! - 32-byte custom `AepAppHeader` (`b"AEP8"`) for Ring-3 user applications (NO hardware access;
 //!   ONLY user-space heap memory, scoped user file access, and `AsutraCommandRing` window draw)
-//! - Shared `AdmLifecycleRequest`, `AdmModuleListResponse`, `AdmCatalogResponse`, and `sys_package_run`.
+//! - Shared `AdmLifecycleRequest`, `AdmModuleListResponse`, `AdmCatalogResponse`, and `ab_package_run`.
 
 use crate::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+use crate::fabric_channel::{
+    FabricChannelDispatchFn as FabricDispatchFn, RegisterFabricChannelFn as RegisterFabricDriverFn,
+};
 use crate::gdi::GdiRequest;
 use crate::input_ring::AsutraInputEvent;
 use crate::module_format::fnv1a_64;
-/// Sovereign fabric dispatch function pointer exported by Ring-3 network/fabric modules.
-pub type FabricDispatchFn = extern "C" fn(ctx: *mut DriverContext, req_ptr: *mut u8) -> i64;
-pub type RegisterFabricDriverFn = extern "C" fn(dispatch_fn: FabricDispatchFn) -> i32;
 use crate::sovereign_call::KernelVerdict;
 use core::mem::size_of;
 

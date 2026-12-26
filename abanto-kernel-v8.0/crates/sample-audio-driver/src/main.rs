@@ -9,13 +9,13 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use abanto_abi::module_lifecycle::DriverContext;
-use abanto_abi::syscall::sys_console_write;
+use abanto_abi::sovereign_call::ab_console_write;
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    abanto_abi::syscall::sys_exit(-1i64 as u64);
+    abanto_abi::sovereign_call::ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut abanto_abi::module_lifecycle::DriverContext) -> i64;
@@ -66,7 +66,7 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
     } else {
         b"[ADM:audio] v1.0 HDA Audio driver initialized in Ring-3 CR3 sandbox.\n".as_slice()
     };
-    let _ = sys_console_write(d.console_cap.handle, msg);
+    let _ = ab_console_write(d.console_cap.handle, msg);
     0
 }
 
@@ -85,7 +85,7 @@ pub extern "C" fn module_unload(ctx: *mut DriverContext) -> i64 {
         }
     }
 
-    let _ = sys_console_write(
+    let _ = ab_console_write(
         d.console_cap.handle,
         b"[ADM:audio] module_unload() completed; DMA & IRQ quiesced.\n",
     );

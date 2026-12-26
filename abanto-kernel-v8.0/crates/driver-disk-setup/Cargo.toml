@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
 abanto-sdk = { path = "../abanto-sdk" }
+
+[lints]
+workspace = true

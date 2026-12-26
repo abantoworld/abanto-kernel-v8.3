@@ -2,8 +2,8 @@
 //!
 //! No filesystem format is hardcoded in `abanto-os.aos`: on boot, it hot-loads
 //! `abanto://samples/abantofs.adm` (`ADM8`, `module_id = 200`) into an isolated Ring-3 CR3
-//! sandbox via `sys_module_install`, then routes all `abanto://` & `usb0://` I/O
-//! through `FsClient` (`sys_vfs_dispatch`).
+//! sandbox via `ab_module_install`, then routes all `abanto://` & `usb0://` I/O
+//! through `FsClient` (`ab_vfs_dispatch`).
 
 #![no_std]
 #![no_main]
@@ -21,12 +21,12 @@ use abanto_abi::handoff::{BootHandoffBlock, ProcessRole};
 use abanto_abi::input_ring::{AsutraInputRing, InputEventKind};
 use abanto_abi::module_lifecycle::AdmLifecycleRequest;
 use abanto_abi::net_ring::AsutraNetRing;
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_module_install, sys_yield};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_module_install, ab_yield};
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(101);
+    ab_exit(101);
 }
 
 fn find_cap(handoff: &BootHandoffBlock, kind: CapabilityKind) -> Option<CapabilityToken> {
@@ -43,11 +43,11 @@ fn find_cap(handoff: &BootHandoffBlock, kind: CapabilityKind) -> Option<Capabili
 #[no_mangle]
 pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     if handoff_ptr.is_null() {
-        sys_exit(1);
+        ab_exit(1);
     }
     let handoff = unsafe { &*handoff_ptr };
     if !handoff.is_compatible() || handoff.role != ProcessRole::AbantoOs {
-        sys_exit(2);
+        ab_exit(2);
     }
 
     let console_cap = find_cap(handoff, CapabilityKind::ConsolePort)
@@ -62,8 +62,8 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         cli::set_cli_mod_cap(mc);
     }
     let power_cap = find_cap(handoff, CapabilityKind::PowerControl).map(|c| c.handle);
-    let net_sock_cap = find_cap(handoff, CapabilityKind::NetSocketEndpoint).map(|c| c.handle);
-    let fs_cap = find_cap(handoff, CapabilityKind::FsVfsEndpoint)
+    let net_sock_cap = find_cap(handoff, CapabilityKind::FabricEndpoint).map(|c| c.handle);
+    let fs_cap = find_cap(handoff, CapabilityKind::StorageEndpoint)
         .map(|c| c.handle)
         .unwrap_or(0);
 
@@ -82,7 +82,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         let ata_path = b"abanto://samples/ata_ahci.adm";
         if cli::is_pkg_in_catalog(mc, ata_path) {
             let ata_req = AdmLifecycleRequest::from_path(b"ata_ahci", ata_path, None);
-            let rc_ata = sys_module_install(mc, &ata_req);
+            let rc_ata = ab_module_install(mc, &ata_req);
             if rc_ata >= 0 {
                 let _ = services::register_service(
                     abanto_sdk::SVC_BLOCK_ATA_AHCI,
@@ -105,11 +105,11 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         let afs_path = b"abanto://samples/abantofs.adm";
         if cli::is_pkg_in_catalog(mc, afs_path) {
             let req = AdmLifecycleRequest::from_path(b"abantofs", afs_path, None);
-            let rc = sys_module_install(mc, &req);
+            let rc = ab_module_install(mc, &req);
             if rc >= 0 {
                 let _ = services::register_service(
                     abanto_sdk::SVC_FS_ABANTOFS,
-                    abanto_abi::module_lifecycle::ADM_ID_ABANTOFS,
+                    abanto_abi::module_lifecycle::ADM_ID_STORAGE_SERVICE,
                     abanto_abi::module_lifecycle::PKG_KIND_ADM,
                     abanto_abi::module_lifecycle::ADM_VERSION,
                     fs_cap,
@@ -129,7 +129,7 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
     let mut volume = afs_v30::FsClient::new(fs_cap);
     if volume.refresh_status() >= 0 && volume.disk_backed {
         cli::write_str(console_cap, "[VFS] Driver=");
-        let _ = sys_console_write(console_cap, volume.driver_label_bytes());
+        let _ = ab_console_write(console_cap, volume.driver_label_bytes());
         cli::write_str(console_cap, " root=abanto:// epoch=");
         cli::write_u64_dec(console_cap, volume.active_epoch);
         cli::write_str(console_cap, " horizon=");
@@ -236,6 +236,6 @@ pub extern "C" fn _start(handoff_ptr: *const BootHandoffBlock) -> ! {
         }
 
         tick = tick.wrapping_add(1);
-        sys_yield();
+        ab_yield();
     }
 }

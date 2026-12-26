@@ -26,8 +26,8 @@ mod ui;
 use abanto_abi::asutra_ring::AsutraCommandRing;
 use abanto_abi::input_ring::AsutraInputEvent;
 use abanto_abi::module_lifecycle::{AepAppFn, AppContext};
-use abanto_abi::net_socket::ChromiumBridgeMsgKind;
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_gpu_submit};
+use abanto_abi::fabric_channel::ChromiumBridgeMsgKind;
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_gpu_submit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
@@ -36,7 +36,7 @@ use crate::ui::{BROWSER, CHROME_WIN_H, CHROME_WIN_W};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 #[used]
@@ -49,7 +49,7 @@ fn render_if_capable(a: &mut AppContext) {
         if ring.magic == AsutraCommandRing::RING_MAGIC {
             let browser = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
             browser.render_to_ring(ring);
-            let _ = sys_gpu_submit(a.gpu_ring_cap.handle);
+            let _ = ab_gpu_submit(a.gpu_ring_cap.handle);
             a.status_flags |= 0x2;
         }
     }
@@ -127,12 +127,12 @@ pub extern "C" fn app_main(ctx: *mut AppContext) -> i64 {
     a.frame_counter = a.frame_counter.wrapping_add(1);
     if appdata_ready {
         a.status_flags |= 0x4;
-        let _ = sys_console_write(
+        let _ = ab_console_write(
             a.console_cap.handle,
             b"[AEP:chrome] v8.1 ready (1024x768, 4 tabs, 512-node DOM, 256KiB HTTP, TLS1.3, sandbox RW).\n",
         );
     } else {
-        let _ = sys_console_write(
+        let _ = ab_console_write(
             a.console_cap.handle,
             b"[AEP:chrome] app_main() running in Zero-HW Ring-3 sandbox.\n",
         );
@@ -199,7 +199,7 @@ pub extern "C" fn app_close(ctx: *mut AppContext) -> i64 {
     }
     let a = unsafe { &mut *ctx };
     a.status_flags = 0;
-    let _ = sys_console_write(
+    let _ = ab_console_write(
         a.console_cap.handle,
         b"[AEP:chrome] app_close() cleanly terminated Chrome sandbox.\n",
     );

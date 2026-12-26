@@ -2,7 +2,7 @@
 //!
 //! Routes all graphics buffer allocation, AIMA import, dirty-region command batching,
 //! scanout presentation, hardware cursor updates, fence waits, and asynchronous driver
-//! event subscriptions exclusively through `CapabilityKind::GdiDevice` (`sys_gdi_dispatch`).
+//! event subscriptions exclusively through `CapabilityKind::GdiDevice` (`ab_gdi_dispatch`).
 
 use abanto_abi::gdi::{
     BufferHandle, FenceHandle, GdiBackendKind, GdiBatchOp, GdiBufferCommand, GdiCapabilities,
@@ -11,7 +11,7 @@ use abanto_abi::gdi::{
     GDI_EVENT_MASK_FENCE, GDI_EVENT_MASK_MODE, GDI_EVENT_MASK_REVOKED, GDI_USAGE_CURSOR,
     GDI_USAGE_RENDER_TARGET, GDI_USAGE_SCANOUT,
 };
-use abanto_abi::syscall::sys_gdi_dispatch;
+use abanto_abi::sovereign_call::ab_gdi_dispatch;
 use core::mem::size_of;
 
 const MAX_CLIENT_BATCH_CMDS: usize = 128;
@@ -130,7 +130,7 @@ impl GdiClient {
         };
         let mut req = GdiRequest::new(GdiOp::QueryVersion);
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 {
             return Err(GdiStatus::ErrInvalidVersion);
         }
@@ -144,7 +144,7 @@ impl GdiClient {
         };
         let mut req = GdiRequest::new(GdiOp::QueryCapabilities);
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 {
             return Err(GdiStatus::ErrDeviceLost);
         }
@@ -170,7 +170,7 @@ impl GdiClient {
         req.create_buf.format = format as u32;
         req.create_buf.usage_flags = usage_flags;
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 || !req.create_buf.out_handle.is_valid() {
             return Err(GdiStatus::ErrNoMemory);
         }
@@ -198,7 +198,7 @@ impl GdiClient {
         req.import_buf.stride_bytes = stride_bytes;
         req.import_buf.format = format as u32;
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 || !req.import_buf.out_handle.is_valid() {
             return Err(GdiStatus::ErrInvalidArg);
         }
@@ -215,7 +215,7 @@ impl GdiClient {
         let mut req = GdiRequest::new(GdiOp::DestroyBuffer);
         req.destroy_buf.handle = handle;
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 {
             return Err(GdiStatus::ErrInvalidHandle);
         }
@@ -335,7 +335,7 @@ impl GdiClient {
         req.submit_cmds.batch_byte_len = byte_len as u32;
         req.data_len = byte_len as u32;
 
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut buf[..byte_len]);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut buf[..byte_len]);
         self.batch_len = 0;
         if rc < 0 || req.status != GdiStatus::Ok as i32 {
             if req.status == GdiStatus::ErrInvalidHandle as i32 {
@@ -360,7 +360,7 @@ impl GdiClient {
         req.present.dirty_rect = dirty;
         req.present.sync_flags = sync_flags;
         let mut empty = [0u8; 0];
-        let rc = sys_gdi_dispatch(cap, &mut req, &mut empty);
+        let rc = ab_gdi_dispatch(cap, &mut req, &mut empty);
         if rc < 0 || req.status != GdiStatus::Ok as i32 {
             if req.status == GdiStatus::ErrInvalidHandle as i32 {
                 self.surface = BufferHandle::INVALID;
@@ -388,7 +388,7 @@ impl GdiClient {
         req.set_cursor.pos_x = pos_x;
         req.set_cursor.pos_y = pos_y;
         let mut empty = [0u8; 0];
-        if sys_gdi_dispatch(cap, &mut req, &mut empty) >= 0 {
+        if ab_gdi_dispatch(cap, &mut req, &mut empty) >= 0 {
             self.cursor_init_sent = true;
             self.cursor_pos_x = pos_x;
             self.cursor_pos_y = pos_y;
@@ -406,7 +406,7 @@ impl GdiClient {
         req.wait_fence.fence = fence;
         req.wait_fence.timeout_ticks = timeout_ticks;
         let mut empty = [0u8; 0];
-        sys_gdi_dispatch(cap, &mut req, &mut empty) >= 0 && req.wait_fence.out_signaled != 0
+        ab_gdi_dispatch(cap, &mut req, &mut empty) >= 0 && req.wait_fence.out_signaled != 0
     }
 
     pub fn subscribe_events(&mut self) {
@@ -424,7 +424,7 @@ impl GdiClient {
         req.subscribe_events.max_events = max_evs as u32;
         let work_len = max_evs * ev_sz;
 
-        if sys_gdi_dispatch(cap, &mut req, &mut buf[..work_len]) < 0 {
+        if ab_gdi_dispatch(cap, &mut req, &mut buf[..work_len]) < 0 {
             return;
         }
         let cnt = (req.subscribe_events.out_event_count as usize).min(max_evs);

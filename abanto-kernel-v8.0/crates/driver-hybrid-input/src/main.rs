@@ -12,7 +12,7 @@ use abanto_abi::input_ring::{
     AsutraInputEvent, AsutraInputRing, InputEventKind, INPUT_FLAG_ABSOLUTE,
 };
 use abanto_abi::module_lifecycle::{DriverContext, PushInputEventFn};
-use abanto_abi::syscall::sys_console_write;
+use abanto_abi::sovereign_call::ab_console_write;
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
@@ -735,7 +735,7 @@ pub extern "C" fn module_init(ctx_ptr: *mut DriverContext) -> i64 {
                 b"[HYBRID-INPUT] hybrid_input.adm online (no PS/2 AUX/I2C-HID hardware; USB HID active).\n"
             }
         };
-        let _ = sys_console_write(ccap, msg);
+        let _ = ab_console_write(ccap, msg);
     }
     0
 }

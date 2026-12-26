@@ -12,3 +12,6 @@ bench = false
 
 [dependencies]
 abanto-abi = { path = "../abanto-abi" }
+
+[lints]
+workspace = true

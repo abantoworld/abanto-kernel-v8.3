@@ -6,7 +6,7 @@
 
 use abanto_abi::asutra_ring::{AsutraCommandRing, AsutraGpuCommand, ASUTRA_SHADER_MAGIC};
 use abanto_abi::gdi::{GdiRect, GDI_PRESENT_IMMEDIATE};
-use abanto_abi::syscall::sys_gpu_submit;
+use abanto_abi::sovereign_call::ab_gpu_submit;
 
 use crate::api::GdiClient;
 use crate::layout::{Rect, TASKBAR_H};
@@ -459,7 +459,7 @@ impl<'a> GpuCanvas<'a> {
     #[inline]
     pub fn push(&self, cmd: AsutraGpuCommand) {
         if self.ring.try_push(&cmd).is_err() {
-            let _ = sys_gpu_submit(self.ring_handle);
+            let _ = ab_gpu_submit(self.ring_handle);
             let _ = self.ring.try_push(&cmd);
         }
     }

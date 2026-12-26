@@ -9,6 +9,7 @@ pub mod asutra_ring;
 pub mod boot_handoff;
 pub mod capability;
 pub mod doorbell;
+pub mod fabric_channel;
 pub mod gdi;
 pub mod grant;
 pub mod handoff;

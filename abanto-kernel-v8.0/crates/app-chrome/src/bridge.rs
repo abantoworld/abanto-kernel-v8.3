@@ -1,6 +1,6 @@
 //! 60 FPS Remote Chromium / V8 Bridge Protocol Codec (`CRB1`)
 
-use abanto_abi::net_socket::{ChromiumBridgeHeader, ChromiumBridgeMsgKind, CHROMIUM_BRIDGE_MAGIC};
+use abanto_abi::fabric_channel::{ChromiumBridgeHeader, ChromiumBridgeMsgKind, CHROMIUM_BRIDGE_MAGIC};
 
 /// Encodes a 16-byte `CRB1` packet header followed by `payload` into `out`.
 pub fn encode_bridge_packet(

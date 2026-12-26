@@ -7,7 +7,7 @@
 //! - Fixed-point BBR (`Startup -> Drain -> ProbeBw -> ProbeRtt`) congestion & pacing engine
 //! - HTTP/1.1, HTTP/2, and QUIC Initial framing helpers
 
-use abanto_abi::net_socket::BbrPhase;
+use abanto_abi::fabric_channel::BbrPhase;
 use crate::dma_pool::{
     build_ipv4_frame, ipv4_pseudo_checksum, ETH_HDR_LEN, ETH_TYPE_IPV4, IP_PROTO_TCP,
 };

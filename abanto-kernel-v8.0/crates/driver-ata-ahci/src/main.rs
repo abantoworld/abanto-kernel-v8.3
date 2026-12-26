@@ -12,14 +12,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use abanto_abi::module_lifecycle::{BlockReadLbaFn, BlockWriteLbaFn, DriverContext};
-use abanto_abi::syscall::{sys_console_write, sys_exit};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 use core::sync::atomic::{fence, Ordering};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -609,7 +609,7 @@ pub extern "C" fn module_init(ctx: *mut DriverContext) -> i64 {
     } else {
         b"[ADM:ata_ahci] PCI 01:01 ATA PIO storage driver online; registered block device.\n".as_slice()
     };
-    let _ = sys_console_write(d.console_cap.handle, msg);
+    let _ = ab_console_write(d.console_cap.handle, msg);
     0
 }
 
@@ -623,7 +623,7 @@ pub extern "C" fn module_unload(ctx: *mut DriverContext) -> i64 {
     d.status_flags = 0;
     d.block_read_lba = None;
     d.block_write_lba = None;
-    let _ = sys_console_write(
+    let _ = ab_console_write(
         d.console_cap.handle,
         b"[ADM:ata_ahci] ATA/AHCI driver unloaded.\n",
     );

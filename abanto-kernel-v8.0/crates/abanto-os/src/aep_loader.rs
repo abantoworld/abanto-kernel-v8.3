@@ -22,8 +22,8 @@ use abanto_sdk::pqc_aep::{
 static mut AEP_DOMAIN_PAGES: [u8; MAX_VFS_IO_BYTES] = [0; MAX_VFS_IO_BYTES];
 
 /// Isolated zero-heap static `.bss` buffer holding a kernel-compatible flat `AEP8` v1 image
-/// (32-byte `AepAppHeader` + decrypted flat code with `PQC8` stripped) for `sys_module_install` /
-/// `sys_module_update` / `sys_package_run`.
+/// (32-byte `AepAppHeader` + decrypted flat code with `PQC8` stripped) for `ab_module_install` /
+/// `ab_module_update` / `ab_package_run`.
 static mut AEP_EXEC_IMAGE: [u8; 32 + MAX_VFS_IO_BYTES] = [0; 32 + MAX_VFS_IO_BYTES];
 
 /// Metadata produced by successful `.aep` validation / in-place decryption.

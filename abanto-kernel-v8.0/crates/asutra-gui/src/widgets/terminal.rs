@@ -9,11 +9,8 @@ use abanto_abi::module_lifecycle::{
     validate_app_sandbox_uri, AbantoUri, AdmLifecycleRequest, PKG_KIND_AEP, POWER_MODE_OFF,
     POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT,
 };
-use abanto_abi::net_socket::{BbrPhase, NetSocketOp, NetSocketRequest};
-use abanto_abi::syscall::{
-    sys_module_install, sys_module_remove, sys_module_update, sys_net_poll, sys_net_send,
-    sys_package_run,
-};
+use abanto_abi::fabric_channel::{BbrPhase, FabricNetOp, FabricNetRequest};
+use abanto_abi::sovereign_call::{ab_module_install, ab_module_remove, ab_module_update, ab_net_channel_dispatch, ab_package_run};
 
 use crate::core::{split_two_tokens, strip_ver_suffix, trim_ascii, GuiVfsClient, LineFmt};
 use crate::input::KeyAction;
@@ -421,11 +418,11 @@ fn push_ipv4(f: &mut LineFmt, ip: [u8; 4]) {
 
 fn execute_terminal_netstat(term: &mut TermState, net_sock_cap: Option<u64>) {
     let Some(nc) = net_sock_cap else {
-        term.push_line(b"[NET] NetSocketEndpoint capability not granted.");
+        term.push_line(b"[NET] FabricEndpoint capability not granted.");
         return;
     };
-    let mut req = NetSocketRequest::new(NetSocketOp::Netstat);
-    if sys_net_poll(nc, &mut req) < 0 {
+    let mut req = FabricNetRequest::new(FabricNetOp::Netstat);
+    if ab_net_channel_dispatch(nc, &mut req) < 0 {
         term.push_line(b"[NET] netstack.adm unavailable (apm install abanto://samples/netstack.adm)");
         return;
     }
@@ -459,12 +456,12 @@ fn execute_terminal_netstat(term: &mut TermState, net_sock_cap: Option<u64>) {
 
 fn execute_terminal_ping(term: &mut TermState, net_sock_cap: Option<u64>, host: &[u8]) {
     let Some(nc) = net_sock_cap else {
-        term.push_line(b"[PING] NetSocketEndpoint capability not granted.");
+        term.push_line(b"[PING] FabricEndpoint capability not granted.");
         return;
     };
-    let mut req = NetSocketRequest::new(NetSocketOp::Ping);
+    let mut req = FabricNetRequest::new(FabricNetOp::Ping);
     req.set_host(host);
-    if sys_net_send(nc, &mut req) < 0 {
+    if ab_net_channel_dispatch(nc, &mut req) < 0 {
         term.push_line(b"[PING] netstack.adm unavailable.");
         return;
     }
@@ -481,12 +478,12 @@ fn execute_terminal_ping(term: &mut TermState, net_sock_cap: Option<u64>, host: 
 
 fn execute_terminal_curl(term: &mut TermState, net_sock_cap: Option<u64>, url: &[u8]) {
     let Some(nc) = net_sock_cap else {
-        term.push_line(b"[CURL] NetSocketEndpoint capability not granted.");
+        term.push_line(b"[CURL] FabricEndpoint capability not granted.");
         return;
     };
     let (host, path, port, tls) = split_url_host_path(url);
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CHROME_NET_SCRATCH) };
-    let mut req = NetSocketRequest::new(NetSocketOp::HttpFetch);
+    let mut req = FabricNetRequest::new(FabricNetOp::HttpFetch);
     req.set_host(host);
     req.set_path(path);
     req.port = port;
@@ -494,7 +491,7 @@ fn execute_terminal_curl(term: &mut TermState, net_sock_cap: Option<u64>, url: &
     req.alpn_proto = if tls { 2 } else { 1 };
     req.data_ptr = scratch.as_mut_ptr() as u64;
     req.data_cap = scratch.len() as u32;
-    if sys_net_send(nc, &mut req) < 0 {
+    if ab_net_channel_dispatch(nc, &mut req) < 0 {
         term.push_line(b"[CURL] Fetch failed (load netstack.adm first).");
         return;
     }
@@ -579,7 +576,7 @@ fn execute_terminal_apm(
             .unwrap_or(0);
         let res = {
             let req = AdmLifecycleRequest::from_path(stem, path, local_len.map(|n| &scratch[..n]));
-            sys_module_install(mc, &req)
+            ab_module_install(mc, &req)
         };
         if res >= 0 {
             if kind_guess == PKG_KIND_AEP || path.ends_with(b".aep") {
@@ -610,7 +607,7 @@ fn execute_terminal_apm(
         let name = strip_ver_suffix(derive_module_name_from_path(raw_name));
         let local_len = volume.cat(path, scratch).ok().filter(|&n| n >= 32);
         let req = AdmLifecycleRequest::from_path(name, path, local_len.map(|n| &scratch[..n]));
-        let res = sys_module_update(mc, &req);
+        let res = ab_module_update(mc, &req);
         if res >= 0 {
             refresh_adm_state(Some(mc));
             let mut f = LineFmt::new();
@@ -631,7 +628,7 @@ fn execute_terminal_apm(
         let raw_name = trim_ascii(if is_purge { &sub[6..] } else { &sub[7..] });
         let name = strip_ver_suffix(derive_module_name_from_path(raw_name));
         let req = AdmLifecycleRequest::from_path(name, b"", None);
-        let res = sys_module_remove(mc, &req);
+        let res = ab_module_remove(mc, &req);
         let mut app_uri_buf = [0u8; 96];
         let vfs_rm = format_app_binary_uri(name, &mut app_uri_buf)
             .map(|u| volume.rm(u).is_ok())
@@ -656,7 +653,7 @@ fn execute_terminal_apm(
         }
         let stem = strip_ver_suffix(derive_module_name_from_path(uri));
         let req = AdmLifecycleRequest::from_path(stem, uri, None);
-        let res = sys_package_run(mc, &req);
+        let res = ab_package_run(mc, &req);
         if res >= 0 {
             ensure_app_sandbox_dirs(stem, None, scratch, volume);
             let sandbox_cap = CapabilityToken {

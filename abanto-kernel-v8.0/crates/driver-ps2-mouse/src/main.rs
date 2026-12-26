@@ -13,13 +13,13 @@
 
 use abanto_abi::input_ring::{AsutraInputEvent, InputEventKind};
 use abanto_abi::module_lifecycle::{DriverContext, PushInputEventFn};
-use abanto_abi::syscall::{sys_console_write, sys_exit};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -114,7 +114,7 @@ fn pause_hint() {
 #[inline]
 fn log(console_cap: u64, msg: &[u8]) {
     if console_cap != 0 {
-        let _ = sys_console_write(console_cap, msg);
+        let _ = ab_console_write(console_cap, msg);
     }
 }
 
@@ -486,7 +486,7 @@ fn decode_and_emit(st: &mut Ps2MouseState, push_fn: PushInputEventFn) -> usize {
 }
 
 /// Non-blocking poll entry invoked by the kernel under this driver's CR3.
-/// IMPORTANT: Never invoke syscalls (`sys_console_write`) inside this kernel-mode callback.
+/// IMPORTANT: Never invoke syscalls (`ab_console_write`) inside this kernel-mode callback.
 #[no_mangle]
 pub extern "C" fn poll_ps2_mouse() -> usize {
     let st = unsafe { &mut *core::ptr::addr_of_mut!(MOUSE_STATE) };

@@ -531,7 +531,7 @@ impl ChromeBrowser {
         o += put_bytes(&mut html[o..], reason);
         o += put_bytes(
             &mut html[o..],
-            b"</p><p>Grant NetSocketEndpoint to route live DNS + TLS 1.3 + HTTP through netstack.adm (id=212).</p>\
+            b"</p><p>Grant FabricEndpoint to route live DNS + TLS 1.3 + HTTP through netstack.adm (id=212).</p>\
 <p><a href='abanto://chrome/home'>Return to Abanto Chrome Home</a></p></body></html>",
         );
         self.load_html_into_dom(&html[..o]);
@@ -1481,7 +1481,7 @@ impl ChromeBrowser {
 }
 
 /// Builds a GDI v1.0 `SubmitCommands` chrome batch (`FillRect`, `DrawBorderRect`, `FlushDirty`)
-/// for `asutra-gui.aui` backends speaking `sys_gdi_dispatch`.
+/// for `asutra-gui.aui` backends speaking `ab_gdi_dispatch`.
 pub fn build_gdi_chrome_frame(
     target: BufferHandle,
     out_cmds: &mut [GdiBufferCommand; 5],

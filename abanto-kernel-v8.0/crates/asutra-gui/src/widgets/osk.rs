@@ -1,6 +1,6 @@
 //! Always-On-Top On-Screen Keyboard (`keyboard.aep`) State & Input Injection (`#![no_std]`)
 
-use abanto_abi::syscall::sys_inject_key_event;
+use abanto_abi::sovereign_call::ab_inject_key_event;
 
 use crate::core::GuiVfsClient;
 use crate::layout::{osk_key_rect, osk_toolbar_rects, osk_window_dims, OskKeyKind, Rect, OSK_KEYS, TITLE_H};
@@ -204,8 +204,8 @@ pub fn handle_osk_click(
         st.set_last(lbl);
 
         if let Some(icap) = input_cap {
-            let _ = sys_inject_key_event(icap, def.hid_usage, ascii, mods, true);
-            let _ = sys_inject_key_event(icap, def.hid_usage, ascii, mods, false);
+            let _ = ab_inject_key_event(icap, def.hid_usage, ascii, mods, true);
+            let _ = ab_inject_key_event(icap, def.hid_usage, ascii, mods, false);
         }
 
         if st.shift {

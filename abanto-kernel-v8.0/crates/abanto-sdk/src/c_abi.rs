@@ -13,7 +13,7 @@ use abanto_abi::gdi::{
     GDI_USAGE_SCANOUT,
 };
 use abanto_abi::module_lifecycle::{AbantoUri, AppContext, VfsOpKind, VfsOpRequest};
-use abanto_abi::syscall::{sys_gdi_dispatch, sys_vfs_dispatch, SyscallError};
+use abanto_abi::sovereign_call::{ab_gdi_dispatch, ab_vfs_dispatch, KernelVerdict};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::mem::size_of;
 
@@ -254,7 +254,7 @@ fn flush_text_batch(
     req.submit_cmds.command_count = *cmd_count as u32;
     req.submit_cmds.batch_byte_len = byte_len as u32;
     req.data_len = byte_len as u32;
-    let rc = sys_gdi_dispatch(gdi_cap, &mut req, &mut batch[..byte_len]);
+    let rc = ab_gdi_dispatch(gdi_cap, &mut req, &mut batch[..byte_len]);
     *cmd_count = 0;
     if rc < 0 {
         rc as i32
@@ -414,7 +414,7 @@ pub extern "C" fn abanto_gui_create_window(
     req.create_buf.usage_flags = GDI_USAGE_SCANOUT | GDI_USAGE_RENDER_TARGET;
 
     let mut sideband = [0u8; 4];
-    let rc = sys_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
+    let rc = ab_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
     if rc < 0 {
         return rc as i32;
     }
@@ -501,7 +501,7 @@ pub extern "C" fn abanto_gui_draw_rect(
     req.submit_cmds.batch_byte_len = GDI_CMD_SIZE as u32;
     req.data_len = GDI_CMD_SIZE as u32;
 
-    let rc = sys_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
+    let rc = ab_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
     if rc < 0 {
         return rc as i32;
     }
@@ -652,7 +652,7 @@ pub extern "C" fn abanto_gui_present(win_id: i32) -> i32 {
     req.present.buffer = target;
     req.present.dirty_rect = dirty;
     let mut sideband = [0u8; 4];
-    let rc = sys_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
+    let rc = ab_gdi_dispatch(gdi_cap, &mut req, &mut sideband);
     if rc < 0 {
         return rc as i32;
     }
@@ -670,11 +670,11 @@ pub extern "C" fn abanto_gui_present(win_id: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u32) -> i32 {
     if path_ptr.is_null() || path_len == 0 || path_len > 96 {
-        return SyscallError::InvalidUriScheme as i32;
+        return KernelVerdict::ArtifactRejected as i32;
     }
     let raw_uri = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
     if AbantoUri::parse(raw_uri).is_err() {
-        return SyscallError::InvalidUriScheme as i32;
+        return KernelVerdict::ArtifactRejected as i32;
     }
     let fs_cap = resolve_fs_cap();
     if fs_cap == 0 {
@@ -711,14 +711,14 @@ pub extern "C" fn abanto_fs_open(path_ptr: *const u8, path_len: usize, flags: u3
     C_ABI_FD_BASE + (idx as i32)
 }
 
-/// Reads up to `len` bytes from an open descriptor `fd` via zero-heap `sys_vfs_dispatch`.
+/// Reads up to `len` bytes from an open descriptor `fd` via zero-heap `ab_vfs_dispatch`.
 #[no_mangle]
 pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     let Some(idx) = fd_index(fd) else {
         return SdkError::NotFound as isize;
     };
     if buf.is_null() {
-        return SyscallError::InvalidPointer as isize;
+        return KernelVerdict::ArenaOutOfBounds as isize;
     }
     if len == 0 {
         return 0;
@@ -736,19 +736,19 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
         (entry.flags, entry.offset, entry.uri, entry.uri_len as usize)
     };
     if (flags & VAULT_ACCESS_READ) == 0 {
-        return SyscallError::PermissionDenied as isize;
+        return KernelVerdict::CapSealMismatch as isize;
     }
     let uri = &uri_buf[..uri_len.min(96)];
     let mut req = match VfsOpRequest::try_new(VfsOpKind::Cat, uri, b"") {
         Ok(r) => r,
-        Err(_) => return SyscallError::InvalidUriScheme as isize,
+        Err(_) => return KernelVerdict::ArtifactRejected as isize,
     };
 
     if offset == 0 {
         let cap = len.min(u32::MAX as usize);
         req.data_ptr = buf as u64;
         req.data_cap = cap as u32;
-        let rc = sys_vfs_dispatch(fs_cap, &mut req);
+        let rc = ab_vfs_dispatch(fs_cap, &mut req);
         if rc < 0 {
             return rc as isize;
         }
@@ -763,7 +763,7 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(C_ABI_IO_SCRATCH) };
     req.data_ptr = scratch.as_mut_ptr() as u64;
     req.data_cap = scratch.len() as u32;
-    let rc = sys_vfs_dispatch(fs_cap, &mut req);
+    let rc = ab_vfs_dispatch(fs_cap, &mut req);
     if rc < 0 {
         return rc as isize;
     }
@@ -780,14 +780,14 @@ pub extern "C" fn abanto_fs_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     take as isize
 }
 
-/// Writes up to `len` bytes to an open descriptor `fd` via zero-heap `sys_vfs_dispatch`.
+/// Writes up to `len` bytes to an open descriptor `fd` via zero-heap `ab_vfs_dispatch`.
 #[no_mangle]
 pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize {
     let Some(idx) = fd_index(fd) else {
         return SdkError::NotFound as isize;
     };
     if buf.is_null() {
-        return SyscallError::InvalidPointer as isize;
+        return KernelVerdict::ArenaOutOfBounds as isize;
     }
     if len == 0 {
         return 0;
@@ -805,19 +805,19 @@ pub extern "C" fn abanto_fs_write(fd: i32, buf: *const u8, len: usize) -> isize 
         (entry.flags, entry.uri, entry.uri_len as usize)
     };
     if (flags & VAULT_ACCESS_WRITE) == 0 {
-        return SyscallError::PermissionDenied as isize;
+        return KernelVerdict::CapSealMismatch as isize;
     }
     let uri = &uri_buf[..uri_len.min(96)];
     let mut req = match VfsOpRequest::try_new(VfsOpKind::Write, uri, b"") {
         Ok(r) => r,
-        Err(_) => return SyscallError::InvalidUriScheme as isize,
+        Err(_) => return KernelVerdict::ArtifactRejected as isize,
     };
 
     let n = len.min(u32::MAX as usize);
     req.data_ptr = buf as u64;
     req.data_len = n as u32;
     req.data_cap = n as u32;
-    let rc = sys_vfs_dispatch(fs_cap, &mut req);
+    let rc = ab_vfs_dispatch(fs_cap, &mut req);
     if rc < 0 {
         return rc as isize;
     }
@@ -847,7 +847,7 @@ pub extern "C" fn abanto_fs_close(fd: i32) -> i32 {
 
 /// Creates a zero-copy capability grant sharing `[owner_va, owner_va + byte_len)` with
 /// `peer_domain` (`0` = any authorized `.adm` driver sandbox).
-/// Returns `0` on success (writing `*out_grant_id`), or negative `SyscallError`.
+/// Returns `0` on success (writing `*out_grant_id`), or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_grant_create(
     owner_va: u64,
@@ -858,7 +858,7 @@ pub extern "C" fn abanto_grant_create(
     out_grant_id: *mut u64,
 ) -> i32 {
     if out_grant_id.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     let mut req = abanto_abi::grant::GrantCreateRequest::new(
         owner_va,
@@ -867,7 +867,7 @@ pub extern "C" fn abanto_grant_create(
         perms,
         flags,
     );
-    let rc = abanto_abi::syscall::sys_grant_create(&mut req);
+    let rc = abanto_abi::sovereign_call::ab_grant_create(&mut req);
     if rc < 0 {
         return rc as i32;
     }
@@ -878,21 +878,21 @@ pub extern "C" fn abanto_grant_create(
 }
 
 /// Maps an authorized zero-copy grant directly into the caller's Ring-3 page table at `peer_va`.
-/// Returns mapped byte count on success (`> 0`), or negative `SyscallError`.
+/// Returns mapped byte count on success (`> 0`), or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_grant_map(grant_id: u64, peer_va: u64, req_perms: u32) -> isize {
-    abanto_abi::syscall::sys_grant_map(grant_id, peer_va, req_perms) as isize
+    abanto_abi::sovereign_call::ab_grant_map(grant_id, peer_va, req_perms) as isize
 }
 
 /// Revokes a zero-copy grant owned by the calling domain, unmapping peer PTEs and flushing TLB.
-/// Returns `0` on success, or negative `SyscallError`.
+/// Returns `0` on success, or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_grant_revoke(grant_id: u64) -> i32 {
-    abanto_abi::syscall::sys_grant_revoke(grant_id) as i32
+    abanto_abi::sovereign_call::ab_grant_revoke(grant_id) as i32
 }
 
 /// Initializes a lock-free SPSC `DoorbellRingHeader` inside an aligned shared grant page.
-/// Returns `0` on success, or negative `SyscallError`.
+/// Returns `0` on success, or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_init(
     ring_ptr: *mut abanto_abi::doorbell::DoorbellRingHeader,
@@ -901,10 +901,10 @@ pub extern "C" fn abanto_doorbell_init(
     peer_domain: u32,
 ) -> i32 {
     if ring_ptr.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     if ((ring_ptr as usize) & 63) != 0 {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     unsafe {
         (*ring_ptr).init_in_place(doorbell_id, owner_domain, peer_domain);
@@ -913,7 +913,7 @@ pub extern "C" fn abanto_doorbell_init(
 }
 
 /// Registers an async kernel doorbell channel backed by an existing zero-copy grant (`grant_id`).
-/// Returns `0` on success (writing `*out_doorbell_id`), or negative `SyscallError`.
+/// Returns `0` on success (writing `*out_doorbell_id`), or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_register(
     grant_id: u64,
@@ -922,9 +922,9 @@ pub extern "C" fn abanto_doorbell_register(
     out_doorbell_id: *mut u64,
 ) -> i32 {
     if grant_id == 0 {
-        return SyscallError::InvalidCapability as i32;
+        return KernelVerdict::CapSealMismatch as i32;
     }
-    let rc = abanto_abi::syscall::sys_doorbell_register(grant_id, peer_domain, flags as u64);
+    let rc = abanto_abi::sovereign_call::ab_doorbell_register(grant_id, peer_domain, flags as u64);
     if rc < 0 {
         return rc as i32;
     }
@@ -937,14 +937,14 @@ pub extern "C" fn abanto_doorbell_register(
 }
 
 /// Pushes a single `DoorbellDesc` onto an SPSC doorbell ring without syscalls.
-/// Returns `0` on success, `-5` (`BufferTooSmall`) if full, or negative `SyscallError`.
+/// Returns `0` on success, `-5` (`BufferTooSmall`) if full, or negative `KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_push(
     ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
     desc: *const abanto_abi::doorbell::DoorbellDesc,
 ) -> i32 {
     if ring_ptr.is_null() || desc.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     let hdr = unsafe { &*ring_ptr };
     if !hdr.is_valid() {
@@ -958,14 +958,14 @@ pub extern "C" fn abanto_doorbell_push(
 }
 
 /// Pops one `DoorbellDesc` from an SPSC doorbell ring without syscalls.
-/// Returns `1` if an entry was written to `out_desc`, `0` if empty, or negative `SdkError`/`SyscallError`.
+/// Returns `1` if an entry was written to `out_desc`, `0` if empty, or negative `SdkError`/`KernelVerdict`.
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_pop(
     ring_ptr: *const abanto_abi::doorbell::DoorbellRingHeader,
     out_desc: *mut abanto_abi::doorbell::DoorbellDesc,
 ) -> i32 {
     if ring_ptr.is_null() || out_desc.is_null() {
-        return SyscallError::InvalidPointer as i32;
+        return KernelVerdict::ArenaOutOfBounds as i32;
     }
     let hdr = unsafe { &*ring_ptr };
     if !hdr.is_valid() {
@@ -986,9 +986,9 @@ pub extern "C" fn abanto_doorbell_pop(
 #[no_mangle]
 pub extern "C" fn abanto_doorbell_ring(doorbell_id: u64, batch_count: u64) -> isize {
     if doorbell_id == 0 {
-        return SyscallError::InvalidCapability as isize;
+        return KernelVerdict::CapSealMismatch as isize;
     }
-    abanto_abi::syscall::sys_doorbell_ring(doorbell_id, batch_count) as isize
+    abanto_abi::sovereign_call::ab_doorbell_ring(doorbell_id, batch_count) as isize
 }
 
 /// Core-pinned zero-syscall Ring-3 <-> Ring-3 fastpath push.
@@ -1003,13 +1003,6 @@ pub extern "C" fn abanto_doorbell_push_fastpath(
 /// Pins the calling domain to a specific AP core ID for zero-syscall core-affinity IPC.
 #[no_mangle]
 pub extern "C" fn abanto_domain_pin_core(core_id: u64) -> isize {
-    unsafe {
-        abanto_abi::syscall::syscall3(
-            abanto_abi::syscall::SyscallNumber::PinDomainCore,
-            core_id,
-            0,
-            0,
-        ) as isize
-    }
+    abanto_abi::sovereign_call::ab_pin_domain_core(core_id) as isize
 }
 

@@ -12,3 +12,6 @@ name = "abanto-uefi-boot"
 path = "src/main.rs"
 test = false
 bench = false
+
+[lints]
+workspace = true

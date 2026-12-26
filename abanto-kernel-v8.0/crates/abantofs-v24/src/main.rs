@@ -29,9 +29,7 @@ use abanto_abi::module_lifecycle::{
     VfsOpRequest, ADM_VFS_DATA_MAX, ADM_VFS_DATA_VA, AFS_ONLY_REQUIRED_ERR_MSG, URI_SCHEME_ABANTO,
     URI_SCHEME_USB0,
 };
-use abanto_abi::syscall::{
-    sys_console_write, sys_exit, sys_nvme_read_blocks, sys_nvme_write_blocks,
-};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_nvme_read_blocks, ab_nvme_write_blocks};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use afs::database::{ModelRecordKind, PersistentDatabase};
 use afs::format::{mount_and_heal_mirrors, Afs24UltimaDescriptor, Afs24UltimaSuperBlock};
@@ -75,7 +73,7 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 #[used]
@@ -118,7 +116,7 @@ fn is_valid_user_ptr<T>(ptr: *const T) -> bool {
         && (addr & (align - 1)) == 0
 }
 
-/// Ring-3 block callback bridging `BlockIoOps.read_sector` to `sys_nvme_read_blocks`.
+/// Ring-3 block callback bridging `BlockIoOps.read_sector` to `ab_nvme_read_blocks`.
 extern "C" fn abanto_block_read_sector(ctx_ptr: *mut u8, lba: u64, out_buf: *mut u8) -> i32 {
     if !is_valid_user_ptr(ctx_ptr as *const DriverContext) || !is_valid_user_ptr(out_buf) {
         return -1;
@@ -132,11 +130,11 @@ extern "C" fn abanto_block_read_sector(ctx_ptr: *mut u8, lba: u64, out_buf: *mut
         None => return -3,
     };
     let slice = unsafe { core::slice::from_raw_parts_mut(out_buf, 512) };
-    let rc = sys_nvme_read_blocks(ctx.nvme_cap.handle, abs_lba, slice, 1);
+    let rc = ab_nvme_read_blocks(ctx.nvme_cap.handle, abs_lba, slice, 1);
     if rc >= 0 { 0 } else { rc as i32 }
 }
 
-/// Ring-3 block callback bridging `BlockIoOps.write_sector` to `sys_nvme_write_blocks`.
+/// Ring-3 block callback bridging `BlockIoOps.write_sector` to `ab_nvme_write_blocks`.
 extern "C" fn abanto_block_write_sector(ctx_ptr: *mut u8, lba: u64, in_buf: *const u8) -> i32 {
     if !is_valid_user_ptr(ctx_ptr as *const DriverContext) || !is_valid_user_ptr(in_buf) {
         return -1;
@@ -150,7 +148,7 @@ extern "C" fn abanto_block_write_sector(ctx_ptr: *mut u8, lba: u64, in_buf: *con
         None => return -3,
     };
     let slice = unsafe { core::slice::from_raw_parts(in_buf, 512) };
-    let rc = sys_nvme_write_blocks(ctx.nvme_cap.handle, abs_lba, slice, 1);
+    let rc = ab_nvme_write_blocks(ctx.nvme_cap.handle, abs_lba, slice, 1);
     if rc >= 0 { 0 } else { rc as i32 }
 }
 
@@ -661,7 +659,7 @@ fn mount_volume(ctx: *const DriverContext, st_ptr: *mut FsRuntimeState) -> i64 {
 
 fn log_msg(ctx: &DriverContext, msg: &[u8]) {
     if ctx.console_cap.is_valid() {
-        let _ = sys_console_write(ctx.console_cap.handle, msg);
+        let _ = ab_console_write(ctx.console_cap.handle, msg);
     }
 }
 

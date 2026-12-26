@@ -3,7 +3,7 @@
 use crate::afs_v30::crc32c_hw_fold;
 use abanto_abi::handoff::HardwareInventoryHeader;
 use abanto_abi::net_ring::{AsutraNetRing, ABANTO_MESH_ETHERTYPE, MAX_ETH_FRAME_BYTES};
-use abanto_abi::syscall::{sys_ipc_send, sys_net_kick};
+use abanto_abi::sovereign_call::{ab_ipc_send, ab_net_kick};
 
 pub const MAX_MESH_PEERS: usize = 16;
 
@@ -167,7 +167,7 @@ pub fn broadcast_mesh_discovery(
 
     let pushed = net_ring.try_push_tx(&frame[..total_len]).is_ok();
     if pushed {
-        let _ = sys_net_kick(net_cap);
+        let _ = ab_net_kick(net_cap);
     }
     pushed
 }
@@ -179,7 +179,7 @@ pub fn poll_mesh_rx(
     peers: &mut PeerMeshTable,
     tick: u64,
 ) -> usize {
-    let _ = sys_net_kick(net_cap);
+    let _ = ab_net_kick(net_cap);
     let mut buf = [0u8; MAX_ETH_FRAME_BYTES];
     let mut discovered = 0usize;
 
@@ -226,5 +226,5 @@ pub fn broadcast_telemetry_to_gui(
         afs_mounted: if afs_mounted { 1 } else { 0 },
         _pad: [0; 2],
     };
-    sys_ipc_send(ipc_cap, msg.as_bytes()) > 0
+    ab_ipc_send(ipc_cap, msg.as_bytes()) > 0
 }

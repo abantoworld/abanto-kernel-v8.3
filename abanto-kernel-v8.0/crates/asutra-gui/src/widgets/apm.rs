@@ -4,7 +4,7 @@ use abanto_abi::module_lifecycle::{
     derive_module_name_from_path, AdmCatalogEntry, AdmLifecycleRequest, AdmModuleInfo,
     PKG_KIND_AEP,
 };
-use abanto_abi::syscall::{sys_module_install, sys_module_remove, sys_module_update};
+use abanto_abi::sovereign_call::{ab_module_install, ab_module_remove, ab_module_update};
 
 use crate::core::{strip_ver_suffix, GuiVfsClient, LineFmt};
 use crate::layout::{Rect, TITLE_H};
@@ -177,7 +177,7 @@ pub fn handle_apm_click(
                 entry.path_bytes(),
                 local_len.map(|n| &scratch[..n]),
             );
-            let res = sys_module_install(mc, &req);
+            let res = ab_module_install(mc, &req);
             if res >= 0 && entry.pkg_kind == PKG_KIND_AEP {
                 ensure_app_sandbox_dirs(stem, local_len, scratch, volume);
             }
@@ -241,7 +241,7 @@ pub fn handle_apm_click(
                 l
             };
             let req = AdmLifecycleRequest::from_path(&name_buf[..name_len], entry.path_bytes(), None);
-            let res = sys_module_update(mc, &req);
+            let res = ab_module_update(mc, &req);
             refresh_adm_state(Some(mc));
             let mut sf = LineFmt::new();
             if res >= 0 {
@@ -260,7 +260,7 @@ pub fn handle_apm_click(
         if let Some(mc) = mod_cap {
             let a = act.entries[sel_act];
             let req = AdmLifecycleRequest::from_path(a.name_bytes(), b"", None);
-            let res = sys_module_remove(mc, &req);
+            let res = ab_module_remove(mc, &req);
             refresh_adm_state(Some(mc));
             let mut sf = LineFmt::new();
             if res >= 0 {

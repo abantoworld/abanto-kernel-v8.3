@@ -1,7 +1,7 @@
 //! Abanto Explorer Widget (`abanto://` & `usb0://` File & Package Browser, `#![no_std]`)
 
 use abanto_abi::module_lifecycle::{derive_module_name_from_path, AdmLifecycleRequest};
-use abanto_abi::syscall::{sys_module_install, sys_package_run};
+use abanto_abi::sovereign_call::{ab_module_install, ab_package_run};
 
 use crate::core::{
     parse_u64_ascii, split_two_tokens, strip_ver_suffix, trim_ascii, GuiVfsClient, LineFmt,
@@ -358,7 +358,7 @@ fn activate_selected_explorer_entry(
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
             let local_len = volume.cat(uri, scratch).ok().filter(|&n| n >= 32);
             let req = AdmLifecycleRequest::from_path(stem, uri, local_len.map(|n| &scratch[..n]));
-            let res = sys_module_install(mc, &req);
+            let res = ab_module_install(mc, &req);
             refresh_adm_state(Some(mc));
             let mut f = LineFmt::new();
             if res >= 0 {
@@ -380,10 +380,10 @@ fn activate_selected_explorer_entry(
             let scratch = unsafe { &mut *core::ptr::addr_of_mut!(VFS_SCRATCH) };
             let local_len = volume.cat(uri, scratch).ok().filter(|&n| n >= 32);
             let ireq = AdmLifecycleRequest::from_path(stem, uri, local_len.map(|n| &scratch[..n]));
-            let _ = sys_module_install(mc, &ireq);
+            let _ = ab_module_install(mc, &ireq);
             ensure_app_sandbox_dirs(stem, local_len, scratch, volume);
             let rreq = AdmLifecycleRequest::from_path(stem, uri, None);
-            let _ = sys_package_run(mc, &rreq);
+            let _ = ab_package_run(mc, &rreq);
             refresh_adm_state(Some(mc));
         }
         launch_aep_by_name(wm, stem, uri, volume, mod_cap, net_sock_cap);

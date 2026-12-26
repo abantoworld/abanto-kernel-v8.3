@@ -13,13 +13,13 @@ use abanto_abi::capability::{CapabilityKind, CapabilityRights};
 use abanto_abi::module_lifecycle::{
     DriverContext, POWER_MODE_OFF, POWER_MODE_RESTART, POWER_MODE_SLEEP,
 };
-use abanto_abi::syscall::{sys_console_write, sys_exit, sys_yield};
+use abanto_abi::sovereign_call::{ab_console_write, ab_exit, ab_yield};
 use abanto_abi::ABANTO_ABI_MAGIC;
 use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    sys_exit(-1i64 as u64);
+    ab_exit(-1i64 as u64);
 }
 
 type AdmFn = extern "C" fn(*mut DriverContext) -> i64;
@@ -94,7 +94,7 @@ unsafe fn io_wait() {
 #[inline]
 fn log(console_cap: u64, msg: &[u8]) {
     if console_cap != 0 {
-        let _ = sys_console_write(console_cap, msg);
+        let _ = ab_console_write(console_cap, msg);
     }
 }
 
@@ -283,7 +283,7 @@ pub extern "C" fn power_control(mode: u64) -> i64 {
                 }
             }
             for _ in 0..4 {
-                let _ = sys_yield();
+                let _ = ab_yield();
             }
 
             let mut iter: u32 = 0;
@@ -293,7 +293,7 @@ pub extern "C" fn power_control(mode: u64) -> i64 {
                 if ps2_ready || ser_ready {
                     break;
                 }
-                if (iter & 0x3FF) == 0 && sys_yield() > 0 {
+                if (iter & 0x3FF) == 0 && ab_yield() > 0 {
                     break;
                 }
                 iter = iter.wrapping_add(1);

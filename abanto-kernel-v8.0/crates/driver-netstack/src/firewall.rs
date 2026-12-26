@@ -7,12 +7,12 @@
 //! - Dynamic per-boot secret derived from `net_ring_cap.kernel_seal`, NIC MAC, MMIO
 //!   base, and RDTSC jitter (zero hardcoded keys).
 //! - CHERI-style spatial bounds checker (`CheriBounds`) guarding `AsutraNetRing`,
-//!   `NetSocketRequest`, `ADM_NET_DATA_VA`, and DMA slab buffers against overflow,
+//!   `FabricNetRequest`, `ADM_FABRIC_DATA_VA`, and DMA slab buffers against overflow,
 //!   null-page dereference, and alignment violations.
 //! - Default-deny policy blocking unauthorized privileged ports, revoked/expired
 //!   tokens, forged seals, and TLS < 1.3 downgrade attempts.
 
-use abanto_abi::net_socket::{NetSocketOp, ADM_NET_DATA_MAX, ADM_NET_DATA_VA};
+use abanto_abi::fabric_channel::{FabricNetOp, ADM_FABRIC_DATA_MAX, ADM_FABRIC_DATA_VA};
 use crate::pqc_tls13::{ct_eq, sha3_256_keyed, TLS_VERSION_13};
 
 pub const MAX_CAP_TOKENS: usize = 16;
@@ -128,17 +128,17 @@ impl ZeroTrustFirewall {
             cheri_violations: 0,
             tls_downgrade_blocks: 0,
             default_app_id: 1,
-            data_window: CheriBounds::new(ADM_NET_DATA_VA, ADM_NET_DATA_MAX as u64, CHERI_PERM_RW, 1),
+            data_window: CheriBounds::new(ADM_FABRIC_DATA_VA, ADM_FABRIC_DATA_MAX as u64, CHERI_PERM_RW, 1),
         }
     }
 
     /// Initializes the per-boot PQC MAC secret and issues the scoped capability token
-    /// for the kernel-verified `NetSocketEndpoint` bridge (`abanto-os` / `asutra-gui`).
+    /// for the kernel-verified `FabricEndpoint` bridge (`abanto-os` / `asutra-gui`).
     pub fn init(&mut self, secret: &[u8; 32], now_us: u64) {
         self.boot_secret = *secret;
         self.tokens = [PqcCapToken::EMPTY; MAX_CAP_TOKENS];
         self.next_nonce = 1;
-        // App ID 1 = kernel-gated NetSocketEndpoint caller (already capability-checked by Ring-0).
+        // App ID 1 = kernel-gated FabricEndpoint caller (already capability-checked by Ring-0).
         let _ = self.issue_token(1, CAP_NET_ALL, 1, 65535, 0, now_us);
         // App ID 203 = chrome.aep (outbound CONNECT/DNS only; no privileged bind).
         let _ = self.issue_token(203, CAP_NET_CONNECT | CAP_NET_DNS | CAP_NET_BRIDGE, 80, 65535, 0, now_us);
@@ -263,21 +263,21 @@ impl ZeroTrustFirewall {
         false
     }
 
-    /// Maps `NetSocketOp` to the minimum Zero-Trust PQC capability right required.
+    /// Maps `FabricNetOp` to the minimum Zero-Trust PQC capability right required.
     #[inline]
     pub const fn required_right_for_op(op: u32) -> u32 {
         match op {
-            x if x == NetSocketOp::Connect as u32
-                || x == NetSocketOp::TlsHandshake as u32
-                || x == NetSocketOp::Send as u32
-                || x == NetSocketOp::HttpFetch as u32 =>
+            x if x == FabricNetOp::Connect as u32
+                || x == FabricNetOp::TlsHandshake as u32
+                || x == FabricNetOp::Send as u32
+                || x == FabricNetOp::HttpFetch as u32 =>
             {
                 CAP_NET_CONNECT
             }
-            x if x == NetSocketOp::DnsResolve as u32 => CAP_NET_DNS,
-            x if x == NetSocketOp::Ping as u32 => CAP_NET_ICMP,
-            x if x == NetSocketOp::BridgeFrame as u32 => CAP_NET_BRIDGE,
-            x if x == NetSocketOp::DhcpRenew as u32 => CAP_NET_ADMIN,
+            x if x == FabricNetOp::DnsResolve as u32 => CAP_NET_DNS,
+            x if x == FabricNetOp::Ping as u32 => CAP_NET_ICMP,
+            x if x == FabricNetOp::BridgeFrame as u32 => CAP_NET_BRIDGE,
+            x if x == FabricNetOp::DhcpRenew as u32 => CAP_NET_ADMIN,
             _ => CAP_NET_CONNECT,
         }
     }
@@ -293,7 +293,7 @@ impl ZeroTrustFirewall {
         true
     }
 
-    /// Verifies CHERI spatial bounds for `ADM_NET_DATA_VA` payload windows.
+    /// Verifies CHERI spatial bounds for `ADM_FABRIC_DATA_VA` payload windows.
     #[inline]
     pub fn check_data_window(&mut self, ptr: u64, len: usize, need_perms: u8) -> bool {
         if len == 0 {

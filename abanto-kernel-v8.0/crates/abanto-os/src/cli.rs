@@ -13,12 +13,8 @@ use abanto_abi::module_lifecycle::{
     POWER_MODE_RESTART, POWER_MODE_SLEEP, URI_ABANTO_ROOT, URI_USERS_APPDATA_ROOT, URI_USERS_ROOT,
 };
 use abanto_abi::net_ring::AsutraNetRing;
-use abanto_abi::net_socket::{BbrPhase, NetSocketOp, NetSocketRequest};
-use abanto_abi::syscall::{
-    sys_console_write, sys_module_catalog, sys_module_install, sys_module_list, sys_module_remove,
-    sys_module_update, sys_net_poll, sys_net_send, sys_package_run, sys_power_control,
-    SyscallError,
-};
+use abanto_abi::fabric_channel::{BbrPhase, FabricNetOp, FabricNetRequest};
+use abanto_abi::sovereign_call::{ab_console_write, ab_module_catalog, ab_module_install, ab_module_list, ab_module_remove, ab_module_update, ab_net_channel_dispatch, ab_package_run, ab_power_control, KernelVerdict};
 use core::sync::atomic::Ordering;
 
 static mut CLI_LIST_SCRATCH: AdmModuleListResponse = AdmModuleListResponse::EMPTY;
@@ -52,7 +48,7 @@ pub fn resolve_active_driver(target_adm_id: u32) -> Option<AdmModuleInfo> {
     }
     unsafe {
         let list = &mut *core::ptr::addr_of_mut!(CLI_LIST_SCRATCH);
-        if sys_module_list(mc, list) < 0 {
+        if ab_module_list(mc, list) < 0 {
             return None;
         }
         let cnt = (list.count as usize).min(list.entries.len());
@@ -140,7 +136,7 @@ impl CliShell {
                     self.line[self.len] = ascii;
                     self.len += 1;
                     let ch = [ascii];
-                    let _ = sys_console_write(console_cap, &ch);
+                    let _ = ab_console_write(console_cap, &ch);
                 }
             }
             _ => {}
@@ -202,7 +198,7 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.verify_disk(b"nvme0", scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
             }
             Err(_) => {
                 write_str(console_cap, AFS_ONLY_REQUIRED_ERR_MSG);
@@ -224,11 +220,11 @@ fn execute_command(
         }
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         write_str(console_cap, "[AFS] Formatting '");
-        let _ = sys_console_write(console_cap, disk);
+        let _ = ab_console_write(console_cap, disk);
         write_str(console_cap, "' as AbantoFS v24 (AFS-ULTIMA)...\n");
         match volume.format_disk(disk, scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
                 return true;
             }
             Err(e) => write_vfs_err(console_cap, "afs format", e),
@@ -241,7 +237,7 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.verify_disk(disk, scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
             }
             Err(_) => {
                 write_str(console_cap, AFS_ONLY_REQUIRED_ERR_MSG);
@@ -262,9 +258,9 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.verify_disk(disk, scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
                 write_str(console_cap, "[INSTALL] Verified AbantoFS v24 on '");
-                let _ = sys_console_write(console_cap, disk);
+                let _ = ab_console_write(console_cap, disk);
                 write_str(console_cap, "' -> installing abanto-kernel.akb, abanto-os.aos, asutra-gui.aui\n");
                 write_str(console_cap, "[INSTALL] Targets: abanto://system/drivers/ | abanto://apps/ | abanto://samples/\n");
                 return true;
@@ -288,7 +284,7 @@ fn execute_command(
         if lbl.is_empty() {
             write_str(console_cap, "unmounted");
         } else {
-            let _ = sys_console_write(console_cap, lbl);
+            let _ = ab_console_write(console_cap, lbl);
         }
         write_str(console_cap, " disk=");
         write_u64_dec(console_cap, volume.disk_backed as u64);
@@ -344,7 +340,7 @@ fn execute_command(
                 if n == 0 {
                     write_str(console_cap, "(empty)\n");
                 } else {
-                    let _ = sys_console_write(console_cap, &scratch[..n]);
+                    let _ = ab_console_write(console_cap, &scratch[..n]);
                 }
             }
             Err(e) => write_vfs_err(console_cap, "ls", e),
@@ -406,7 +402,7 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.cat(uri, scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
                 if n == 0 || scratch[n - 1] != b'\n' {
                     write_str(console_cap, "\n");
                 }
@@ -443,7 +439,7 @@ fn execute_command(
         match volume.snapshot(name) {
             Ok(()) => {
                 write_str(console_cap, "[VFS] Snapshot '");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, "' committed (epoch=");
                 write_u64_dec(console_cap, volume.active_epoch);
                 write_str(console_cap, ", snaps=");
@@ -464,7 +460,7 @@ fn execute_command(
                     write_str(console_cap, "[TIME-TRAVEL] No snapshots recorded yet.\n");
                 } else {
                     write_str(console_cap, "[TIME-TRAVEL] AbantoFS v24 CoW snapshots:\n");
-                    let _ = sys_console_write(console_cap, &scratch[..n]);
+                    let _ = ab_console_write(console_cap, &scratch[..n]);
                 }
             }
             Err(e) => write_vfs_err(console_cap, "history", e),
@@ -481,7 +477,7 @@ fn execute_command(
         match volume.rollback(arg) {
             Ok(()) => {
                 write_str(console_cap, "[TIME-TRAVEL] Rolled back live to '");
-                let _ = sys_console_write(console_cap, arg);
+                let _ = ab_console_write(console_cap, arg);
                 write_str(console_cap, "' (new epoch=");
                 write_u64_dec(console_cap, volume.active_epoch);
                 write_str(console_cap, ", merkle=");
@@ -498,7 +494,7 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.scrub(scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
             }
             Err(e) => write_vfs_err(console_cap, "scrub", e),
         }
@@ -509,7 +505,7 @@ fn execute_command(
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_VFS_SCRATCH) };
         match volume.gc(scratch) {
             Ok(n) => {
-                let _ = sys_console_write(console_cap, &scratch[..n]);
+                let _ = ab_console_write(console_cap, &scratch[..n]);
                 return true;
             }
             Err(e) => write_vfs_err(console_cap, "gc", e),
@@ -532,7 +528,7 @@ fn execute_command(
             };
             match volume.db_put(table, key, val, scratch) {
                 Ok(n) => {
-                    let _ = sys_console_write(console_cap, &scratch[..n]);
+                    let _ = ab_console_write(console_cap, &scratch[..n]);
                     return true;
                 }
                 Err(e) => write_vfs_err(console_cap, "db put", e),
@@ -544,7 +540,7 @@ fn execute_command(
                     if n == 0 {
                         write_str(console_cap, "(no records)\n");
                     } else {
-                        let _ = sys_console_write(console_cap, &scratch[..n]);
+                        let _ = ab_console_write(console_cap, &scratch[..n]);
                     }
                 }
                 Err(e) => write_vfs_err(console_cap, "db query", e),
@@ -643,7 +639,7 @@ fn strip_apm_command(cmd: &[u8]) -> Option<&[u8]> {
 fn detect_kind_from_catalog(mc: u64, path: &[u8]) -> u8 {
     unsafe {
         let cat = &mut *core::ptr::addr_of_mut!(CLI_CAT_SCRATCH);
-        if sys_module_catalog(mc, cat) >= 0 {
+        if ab_module_catalog(mc, cat) >= 0 {
             let cnt = (cat.count as usize).min(cat.entries.len());
             for i in 0..cnt {
                 let c = &cat.entries[i];
@@ -667,7 +663,7 @@ fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> 
     if path.starts_with(b"abanto://") || path.starts_with(b"usb0://") {
         let n = volume.cat(path, buf).ok().filter(|&n| n >= 32)?;
         // Reject truncated ADM8 reads (e.g., drivers larger than 32 KiB VFS window)
-        // so sys_module_install resolves the full binary from STAGED_CATALOG.
+        // so ab_module_install resolves the full binary from STAGED_CATALOG.
         if &buf[0..4] == b"ADM8" {
             let payload_len = u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize;
             if 32usize.saturating_add(payload_len) != n {
@@ -682,7 +678,7 @@ fn try_read_pkg_from_vfs(volume: &mut FsClient, path: &[u8], buf: &mut [u8]) -> 
 pub fn is_pkg_in_catalog(mc: u64, path: &[u8]) -> bool {
     unsafe {
         let cat = &mut *core::ptr::addr_of_mut!(CLI_CAT_SCRATCH);
-        if sys_module_catalog(mc, cat) >= 0 {
+        if ab_module_catalog(mc, cat) >= 0 {
             let cnt = (cat.count as usize).min(cat.entries.len());
             for i in 0..cnt {
                 let c = &cat.entries[i];
@@ -710,7 +706,7 @@ pub fn boot_autoload_power_driver(console_cap: u64, mod_cap: u64, volume: &mut F
     let rc_pwr = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let pwr_req = AdmLifecycleRequest::from_path(b"acpi_power", path, local_bytes);
-        sys_module_install(mod_cap, &pwr_req)
+        ab_module_install(mod_cap, &pwr_req)
     };
     if rc_pwr >= 0 {
         let _ = crate::services::register_service(
@@ -749,7 +745,7 @@ pub fn boot_autoload_netstack_driver(console_cap: u64, mod_cap: u64, volume: &mu
     let rc_net = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let net_req = AdmLifecycleRequest::from_path(b"netstack", path, local_bytes);
-        sys_module_install(mod_cap, &net_req)
+        ab_module_install(mod_cap, &net_req)
     };
     if rc_net >= 0 {
         let _ = crate::services::register_service(
@@ -788,7 +784,7 @@ pub fn boot_autoload_ps2_mouse_driver(console_cap: u64, mod_cap: u64, volume: &m
     let rc_ps2 = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let req = AdmLifecycleRequest::from_path(b"ps2_mouse", path, local_bytes);
-        sys_module_install(mod_cap, &req)
+        ab_module_install(mod_cap, &req)
     };
     if rc_ps2 >= 0 {
         write_str(
@@ -819,7 +815,7 @@ pub fn boot_autoload_usb_hid_driver(console_cap: u64, mod_cap: u64, volume: &mut
     let rc_hid = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let req = AdmLifecycleRequest::from_path(b"usb_xhci_hid", path, local_bytes);
-        sys_module_install(mod_cap, &req)
+        ab_module_install(mod_cap, &req)
     };
     if rc_hid >= 0 {
         write_str(
@@ -850,7 +846,7 @@ pub fn boot_autoload_hybrid_input_driver(console_cap: u64, mod_cap: u64, volume:
     let rc_hi = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let req = AdmLifecycleRequest::from_path(b"hybrid_input", path, local_bytes);
-        sys_module_install(mod_cap, &req)
+        ab_module_install(mod_cap, &req)
     };
     if rc_hi >= 0 {
         let _ = crate::services::register_service(
@@ -893,7 +889,7 @@ pub fn boot_autoload_gpu_driver(console_cap: u64, mod_cap: u64, volume: &mut FsC
     let rc_gpu = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let req = AdmLifecycleRequest::from_path(b"asutra_gpu", path, local_bytes);
-        sys_module_install(mod_cap, &req)
+        ab_module_install(mod_cap, &req)
     };
     if rc_gpu >= 0 {
         let assigned_id = crate::services::register_module_service(
@@ -937,7 +933,7 @@ pub fn boot_autoload_disk_setup_driver(console_cap: u64, mod_cap: u64, volume: &
     let rc_ds = {
         let local_bytes = local_len.map(|n| &scratch[..n]);
         let req = AdmLifecycleRequest::from_path(b"disk_setup", path, local_bytes);
-        sys_module_install(mod_cap, &req)
+        ab_module_install(mod_cap, &req)
     };
     if rc_ds >= 0 {
         let assigned_id = crate::services::register_module_service(
@@ -1000,11 +996,11 @@ fn handle_netstat_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Opti
         return false;
     };
     let Some(nc) = net_sock_cap else {
-        write_str(console_cap, "[NET] NetSocketEndpoint capability not granted.\n");
+        write_str(console_cap, "[NET] FabricEndpoint capability not granted.\n");
         return false;
     };
-    let mut req = NetSocketRequest::new(NetSocketOp::Netstat);
-    let rc = sys_net_poll(nc, &mut req);
+    let mut req = FabricNetRequest::new(FabricNetOp::Netstat);
+    let rc = ab_net_channel_dispatch(nc, &mut req);
     if rc < 0 {
         write_str(console_cap, "[NET] netstack.adm not responding. Run 'apm update' or reinstall.\n");
         return false;
@@ -1056,24 +1052,24 @@ fn handle_ping_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<
         return false;
     };
     let Some(nc) = net_sock_cap else {
-        write_str(console_cap, "[PING] NetSocketEndpoint capability not granted.\n");
+        write_str(console_cap, "[PING] FabricEndpoint capability not granted.\n");
         return false;
     };
-    let mut req = NetSocketRequest::new(NetSocketOp::Ping);
+    let mut req = FabricNetRequest::new(FabricNetOp::Ping);
     req.set_host(host);
-    let rc = sys_net_send(nc, &mut req);
+    let rc = ab_net_channel_dispatch(nc, &mut req);
     if rc < 0 {
         write_str(console_cap, "[PING] netstack.adm unavailable.\n");
         return false;
     }
     write_str(console_cap, "PING ");
-    let _ = sys_console_write(console_cap, host);
+    let _ = ab_console_write(console_cap, host);
     write_str(console_cap, " (");
     write_ipv4(console_cap, req.peer_ip.as_v4());
     write_str(console_cap, "): 64 bytes icmp_seq=1 ttl=64 time=");
     write_u64_dec(console_cap, req.rtt_us as u64);
     write_str(console_cap, " us\n  ");
-    let _ = sys_console_write(console_cap, req.summary_bytes());
+    let _ = ab_console_write(console_cap, req.summary_bytes());
     write_str(console_cap, "\n");
     false
 }
@@ -1084,12 +1080,12 @@ fn handle_curl_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<
         return false;
     };
     let Some(nc) = net_sock_cap else {
-        write_str(console_cap, "[CURL] NetSocketEndpoint capability not granted.\n");
+        write_str(console_cap, "[CURL] FabricEndpoint capability not granted.\n");
         return false;
     };
     let (host, path, port, tls) = split_url_host_path(url);
     let scratch = unsafe { &mut *core::ptr::addr_of_mut!(CLI_NET_SCRATCH) };
-    let mut req = NetSocketRequest::new(NetSocketOp::HttpFetch);
+    let mut req = FabricNetRequest::new(FabricNetOp::HttpFetch);
     req.set_host(host);
     req.set_path(path);
     req.port = port;
@@ -1097,7 +1093,7 @@ fn handle_curl_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<
     req.alpn_proto = if tls { 2 } else { 1 };
     req.data_ptr = scratch.as_mut_ptr() as u64;
     req.data_cap = scratch.len() as u32;
-    let rc = sys_net_send(nc, &mut req);
+    let rc = ab_net_channel_dispatch(nc, &mut req);
     if rc < 0 {
         write_str(console_cap, "[CURL] Fetch failed (load netstack.adm first).\n");
         return false;
@@ -1105,7 +1101,7 @@ fn handle_curl_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<
     write_str(console_cap, "[CURL] HTTP ");
     write_u64_dec(console_cap, req.http_status as u64);
     write_str(console_cap, " host=");
-    let _ = sys_console_write(console_cap, host);
+    let _ = ab_console_write(console_cap, host);
     write_str(console_cap, " tls=");
     write_str(console_cap, if req.tls_version == 13 { "1.3-ChaCha20" } else { "plain" });
     write_str(console_cap, " alpn=");
@@ -1124,7 +1120,7 @@ fn handle_curl_cmd(console_cap: u64, net_sock_cap: Option<u64>, mod_cap: Option<
     write_str(console_cap, "us\n");
     let show = (req.bytes_transferred as usize).min(720).min(scratch.len());
     if show > 0 {
-        let _ = sys_console_write(console_cap, &scratch[..show]);
+        let _ = ab_console_write(console_cap, &scratch[..show]);
         if scratch[show - 1] != b'\n' {
             write_str(console_cap, "\n");
         }
@@ -1155,7 +1151,7 @@ fn dispatch_power_cmd(
         let _ = volume.refresh_status();
         write_str(console_cap, "[POWER] Dispatching Power Off to acpi_power.adm...\n");
     }
-    let res = sys_power_control(pc, mode);
+    let res = ab_power_control(pc, mode);
     if res < 0 {
         write_str(
             console_cap,
@@ -1184,7 +1180,7 @@ fn handle_apm_command(
     if sub == b"list" || sub.is_empty() {
         unsafe {
             let list = &mut *core::ptr::addr_of_mut!(CLI_LIST_SCRATCH);
-            if sys_module_list(mc, list) < 0 {
+            if ab_module_list(mc, list) < 0 {
                 write_str(console_cap, "[APM] ModuleList syscall error.\n");
                 return false;
             }
@@ -1266,7 +1262,7 @@ fn handle_apm_command(
             }
 
             let cat = &mut *core::ptr::addr_of_mut!(CLI_CAT_SCRATCH);
-            if sys_module_catalog(mc, cat) >= 0 {
+            if ab_module_catalog(mc, cat) >= 0 {
                 let ccnt = (cat.count as usize).min(cat.entries.len());
                 write_str(console_cap, "[APM] Discoverable Packages (");
                 write_u64_dec(console_cap, ccnt as u64);
@@ -1274,9 +1270,9 @@ fn handle_apm_command(
                 for i in 0..ccnt {
                     let c = &cat.entries[i];
                     write_str(console_cap, "  [");
-                    let _ = sys_console_write(console_cap, &c.magic);
+                    let _ = ab_console_write(console_cap, &c.magic);
                     write_str(console_cap, "] ");
-                    let _ = sys_console_write(console_cap, c.path_bytes());
+                    let _ = ab_console_write(console_cap, c.path_bytes());
                     write_str(console_cap, " (");
                     write_u64_dec(console_cap, c.size_bytes);
                     write_str(console_cap, " B, id=");
@@ -1360,7 +1356,7 @@ fn handle_apm_command(
         let res = {
             let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
             let req = AdmLifecycleRequest::from_path(stem, path, local_bytes);
-            sys_module_install(mc, &req)
+            ab_module_install(mc, &req)
         };
         if aep_wipe_len > 0 {
             crate::aep_loader::wipe_domain_pages(aep_wipe_len);
@@ -1396,7 +1392,7 @@ fn handle_apm_command(
                 }
 
                 write_str(console_cap, "[APM] Magic=AEP8 -> Installed app 'abanto://apps/");
-                let _ = sys_console_write(console_cap, stem);
+                let _ = ab_console_write(console_cap, stem);
                 write_str(console_cap, ".aep' into slot #");
                 write_u64_dec(console_cap, res as u64);
                 if raw_hdr_id == abanto_sdk::AUTO_ID {
@@ -1407,12 +1403,12 @@ fn handle_apm_command(
                 write_str(console_cap, "\n");
                 if let Some(dir_uri) = appdata_dir {
                     write_str(console_cap, "[APM] Created sandbox data folder '");
-                    let _ = sys_console_write(console_cap, dir_uri);
+                    let _ = ab_console_write(console_cap, dir_uri);
                     write_str(console_cap, "/'\n");
                 }
             } else {
                 write_str(console_cap, "[APM] Magic=ADM8 -> Installed driver 'abanto://system/drivers/");
-                let _ = sys_console_write(console_cap, stem);
+                let _ = ab_console_write(console_cap, stem);
                 write_str(console_cap, ".adm' into slot #");
                 write_u64_dec(console_cap, res as u64);
                 if raw_hdr_id == abanto_sdk::AUTO_ID {
@@ -1485,7 +1481,7 @@ fn handle_apm_command(
         let res = {
             let local_bytes = aep_exec_override.or_else(|| local_len.map(|n| &scratch[..n]));
             let req = AdmLifecycleRequest::from_path(name, path, local_bytes);
-            sys_module_update(mc, &req)
+            ab_module_update(mc, &req)
         };
         if aep_wipe_len > 0 {
             crate::aep_loader::wipe_domain_pages(aep_wipe_len);
@@ -1503,21 +1499,21 @@ fn handle_apm_command(
             let _ = volume.refresh_status();
             if is_aep {
                 write_str(console_cap, "[APM] Updated 'abanto://apps/");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, ".aep' from '");
-                let _ = sys_console_write(console_cap, path);
+                let _ = ab_console_write(console_cap, path);
                 write_str(console_cap, "' (appdata preserved, slot #");
                 write_u64_dec(console_cap, res as u64);
                 write_str(console_cap, ")\n");
             } else {
                 write_str(console_cap, "[APM] Live-updated '");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, "' from '");
-                let _ = sys_console_write(console_cap, path);
+                let _ = ab_console_write(console_cap, path);
                 write_str(console_cap, "' with zero reboot (slot #");
                 write_u64_dec(console_cap, res as u64);
                 write_str(console_cap, ", active_vfs=");
-                let _ = sys_console_write(console_cap, volume.driver_label_bytes());
+                let _ = ab_console_write(console_cap, volume.driver_label_bytes());
                 write_str(console_cap, ")\n");
             }
             return true;
@@ -1536,7 +1532,7 @@ fn handle_apm_command(
         let name = strip_ver(derive_module_name_from_path(raw_name));
         let was_aep = lookup_installed_kind(mc, name) == PKG_KIND_AEP;
         let req = AdmLifecycleRequest::from_path(name, b"", None);
-        let res = sys_module_remove(mc, &req);
+        let res = ab_module_remove(mc, &req);
         let mut app_uri_buf = [0u8; 96];
         let vfs_removed = format_app_binary_uri(name, &mut app_uri_buf)
             .map(|u| volume.rm(u).is_ok())
@@ -1545,13 +1541,13 @@ fn handle_apm_command(
             let _ = volume.refresh_status();
             if was_aep || vfs_removed {
                 write_str(console_cap, "[APM] Removed 'abanto://apps/");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, ".aep' (appdata preserved at 'abanto://users/appdata/");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, "/')\n");
             } else {
                 write_str(console_cap, "[APM] Unloaded & removed '");
-                let _ = sys_console_write(console_cap, name);
+                let _ = ab_console_write(console_cap, name);
                 write_str(console_cap, "' cleanly (freed CR3 sandbox)\n");
             }
             return true;
@@ -1569,7 +1565,7 @@ fn handle_apm_command(
         }
         let name = strip_ver(derive_module_name_from_path(raw_name));
         let req = AdmLifecycleRequest::from_path(name, b"", None);
-        let res = sys_module_remove(mc, &req);
+        let res = ab_module_remove(mc, &req);
         let mut app_uri_buf = [0u8; 96];
         let bin_removed = format_app_binary_uri(name, &mut app_uri_buf)
             .map(|u| volume.rm(u).is_ok())
@@ -1584,9 +1580,9 @@ fn handle_apm_command(
         if res >= 0 || bin_removed || wiped_count > 0 {
             let _ = volume.refresh_status();
             write_str(console_cap, "[APM] Purged '");
-            let _ = sys_console_write(console_cap, name);
+            let _ = ab_console_write(console_cap, name);
             write_str(console_cap, "' binary and wiped 'abanto://users/appdata/");
-            let _ = sys_console_write(console_cap, name);
+            let _ = ab_console_write(console_cap, name);
             write_str(console_cap, "/'\n");
             return true;
         } else {
@@ -1644,7 +1640,7 @@ fn handle_apm_command(
             }
         };
         let req = AdmLifecycleRequest::from_path(stem, raw_app, exec_override);
-        let res = sys_package_run(mc, &req);
+        let res = ab_package_run(mc, &req);
         if staged_wipe_len > 0 {
             crate::aep_loader::wipe_domain_pages(staged_wipe_len);
         }
@@ -1684,12 +1680,12 @@ fn handle_apm_command(
                 }
             }
             write_str(console_cap, "[APM] Launched '");
-            let _ = sys_console_write(console_cap, raw_app);
+            let _ = ab_console_write(console_cap, raw_app);
             write_str(console_cap, "' in ASUTRA GUI window (slot #");
             write_u64_dec(console_cap, res as u64);
             write_str(console_cap, ", Zero-HW Sandbox)\n");
             write_str(console_cap, "[APM] Sandbox Cap -> RW ONLY 'abanto://users/appdata/");
-            let _ = sys_console_write(console_cap, stem);
+            let _ = ab_console_write(console_cap, stem);
             write_str(console_cap, "/' (other folders BLOCKED)\n");
             return true;
         } else {
@@ -1787,7 +1783,7 @@ fn handle_amk_command(
         match crate::adm_loader::validate_adm_package(&scratch[..n]) {
             Ok(info) => {
                 write_str(console_cap, "[PQC-ADM8] VERIFIED ");
-                let _ = sys_console_write(console_cap, path);
+                let _ = ab_console_write(console_cap, path);
                 write_str(console_cap, if info.pqc_sealed { " (signed+sealed" } else { " (signed" });
                 write_str(console_cap, ", id=");
                 write_u64_dec(console_cap, info.module_id as u64);
@@ -1830,7 +1826,7 @@ fn handle_amk_command(
     };
     let res = {
         let req = AdmLifecycleRequest::from_path(stem, path, Some(kernel_img));
-        sys_module_install(mc, &req)
+        ab_module_install(mc, &req)
     };
     crate::adm_loader::wipe_adm_domain_pages(info.payload_len);
 
@@ -1849,7 +1845,7 @@ fn handle_amk_command(
         } else {
             write_str(console_cap, "loaded '");
         }
-        let _ = sys_console_write(console_cap, path);
+        let _ = ab_console_write(console_cap, path);
         write_str(console_cap, "' into slot #");
         write_u64_dec(console_cap, res as u64);
         if info.module_id == abanto_sdk::AUTO_ID {
@@ -1946,7 +1942,7 @@ fn find_abanto_scheme(line: &[u8]) -> Option<usize> {
 fn lookup_installed_kind(mc: u64, name: &[u8]) -> u8 {
     unsafe {
         let list = &mut *core::ptr::addr_of_mut!(CLI_LIST_SCRATCH);
-        if sys_module_list(mc, list) >= 0 {
+        if ab_module_list(mc, list) >= 0 {
             let cnt = (list.count as usize).min(list.entries.len());
             for i in 0..cnt {
                 if list.entries[i].name_bytes() == name {
@@ -1997,12 +1993,12 @@ fn write_vfs_err(console_cap: u64, op: &str, code: i64) {
 }
 
 fn write_apm_err(console_cap: u64, op: &str, code: i64) {
-    if code == (SyscallError::AfsFormatRequired as i64) {
+    if code == (KernelVerdict::ArtifactRejected as i64) {
         write_str(console_cap, AFS_ONLY_REQUIRED_ERR_MSG);
         write_str(console_cap, "\n");
         return;
     }
-    if code == (SyscallError::InvalidUriScheme as i64) {
+    if code == (KernelVerdict::ArtifactRejected as i64) {
         write_uri_err(console_cap, "InvalidUriScheme");
         return;
     }
@@ -2057,22 +2053,22 @@ fn trim_ascii(mut s: &[u8]) -> &[u8] {
 }
 
 pub fn write_str(console_cap: u64, s: &str) {
-    let _ = sys_console_write(console_cap, s.as_bytes());
+    let _ = ab_console_write(console_cap, s.as_bytes());
 }
 
 pub fn write_hex_prefix(console_cap: u64, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
         let pair = [HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
-        let _ = sys_console_write(console_cap, &pair);
+        let _ = ab_console_write(console_cap, &pair);
     }
 }
 
 fn write_bytes_padded(console_cap: u64, s: &[u8], width: usize) {
     let show = s.len().min(width);
-    let _ = sys_console_write(console_cap, &s[..show]);
+    let _ = ab_console_write(console_cap, &s[..show]);
     for _ in show..width {
-        let _ = sys_console_write(console_cap, b" ");
+        let _ = ab_console_write(console_cap, b" ");
     }
 }
 
@@ -2091,9 +2087,9 @@ fn write_u64_dec_padded(console_cap: u64, val: u64, width: usize) {
         }
     }
     let digits = buf.len() - idx;
-    let _ = sys_console_write(console_cap, &buf[idx..]);
+    let _ = ab_console_write(console_cap, &buf[idx..]);
     for _ in digits..width {
-        let _ = sys_console_write(console_cap, b" ");
+        let _ = ab_console_write(console_cap, b" ");
     }
 }
 
@@ -2104,13 +2100,13 @@ fn write_u16_hex4(console_cap: u64, val: u16) {
         let shift = (3 - i) * 4;
         buf[i] = HEX[((val >> shift) & 0xF) as usize];
     }
-    let _ = sys_console_write(console_cap, &buf);
+    let _ = ab_console_write(console_cap, &buf);
 }
 
 pub fn write_u64_dec(console_cap: u64, mut val: u64) {
     let mut buf = [0u8; 20];
     if val == 0 {
-        let _ = sys_console_write(console_cap, b"0");
+        let _ = ab_console_write(console_cap, b"0");
         return;
     }
     let mut idx = buf.len();
@@ -2119,5 +2115,5 @@ pub fn write_u64_dec(console_cap: u64, mut val: u64) {
         buf[idx] = b'0' + (val % 10) as u8;
         val /= 10;
     }
-    let _ = sys_console_write(console_cap, &buf[idx..]);
+    let _ = ab_console_write(console_cap, &buf[idx..]);
 }
