@@ -1384,7 +1384,12 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut FabricNet
     let _ = drain_doorbell_ring(st);
 
     // Zero-Trust PQC capability firewall & strict TLS 1.3 gate.
-    if !st.firewall.check_tls_policy(req.tls_version) {
+    let tls_ver_u8 = if req.tls_version > 0xFF {
+        0xFF
+    } else {
+        req.tls_version as u8
+    };
+    if !st.firewall.check_tls_policy(tls_ver_u8) {
         req.status_code = -13;
         req.set_summary(b"Blocked: TLS < 1.3 downgrade rejected by PQC policy");
         populate_telemetry(st, req);
@@ -1477,14 +1482,14 @@ pub extern "C" fn net_dispatch(_ctx: *mut DriverContext, req_ptr: *mut FabricNet
                 }
                 i += 1;
             }
-            if let Some(fd) = found {
-                req.conduit_slot = fd;
+            if let Some(conduit_id) = found.filter(|&id| id >= 0) {
+                req.conduit_slot = conduit_id as u32;
                 req.status_code = 0;
-                req.set_summary(b"Socket allocated (Zero-Trust PQC + CHERI guarded)");
-                fd as i64
+                req.set_summary(b"Channel allocated (Zero-Trust PQC + CHERI guarded)");
+                conduit_id as i64
             } else {
                 req.status_code = -5;
-                req.set_summary(b"Socket table full");
+                req.set_summary(b"Channel table full");
                 -5
             }
         }
