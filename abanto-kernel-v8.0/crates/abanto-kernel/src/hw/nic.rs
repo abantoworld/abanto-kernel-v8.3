@@ -209,7 +209,6 @@ impl NicController {
             0x8086 => Self::init_e1000e(dev),
             0x10EC => Self::init_rtl8169(dev),
             _ => Err("Hypervisor NIC disabled in sovereign Ring-0"),
-            _ => Err("Unsupported PCIe NIC vendor"),
         }
     }
 

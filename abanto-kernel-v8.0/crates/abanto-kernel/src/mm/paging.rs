@@ -335,10 +335,14 @@ impl AddressSpace {
 
 #[inline(always)]
 pub fn read_cr3() -> u64 {
-    let mut cr3: u64 = 0;
+    let cr3: u64;
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        cr3 = 0;
     }
     cr3 & ADDR_MASK
 }

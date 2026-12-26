@@ -298,10 +298,14 @@ extern "x86-interrupt" fn gp_handler(frame: InterruptFrame, err: u64) {
 
 extern "x86-interrupt" fn pf_handler(frame: InterruptFrame, err: u64) {
     unsafe { ensure_kernel_gs_for_fault(frame.cs) };
-    let mut cr2: u64 = 0;
+    let cr2: u64;
     #[cfg(all(target_arch = "x86_64", not(kani)))]
     unsafe {
         core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack));
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    {
+        cr2 = 0;
     }
     let dom_id = crate::proc::domain::active_domain_id();
     if dom_id != 0 {

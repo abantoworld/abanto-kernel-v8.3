@@ -654,7 +654,7 @@ pub fn write_primary_sectors(lba: u64, sector_count: u16, src_virt: *const u8, s
 /// Scans the primary NVMe disk's GPT partition table (LBA 1 header + entries)
 /// for the `ABANTO-DATA-PART` data partition, returning `(first_lba, sector_count)`.
 pub fn detect_storage_gpt_partition() -> Option<(u64, u64)> {
-    const TARGET_NAME: [u8; 12] = *b"ABANTO-DATA-PART";
+    const TARGET_NAME: [u8; 16] = *b"ABANTO-DATA-PART";
     let mut hdr = [0u8; 512];
     if read_primary_sectors(1, 1, hdr.as_mut_ptr(), 512).is_err() {
         return None;

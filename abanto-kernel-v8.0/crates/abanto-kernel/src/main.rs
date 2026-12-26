@@ -102,7 +102,7 @@ pub extern "C" fn _start(handoff_ptr: *const AbantoBootHandoff) -> ! {
     );
 
     let acpi_info = if handoff.acpi_rsdp_phys != 0 {
-        hw::acpi::discover_acpi(handoff.acpi_rsdp_phys)
+        hw::acpi::discover_acpi((handoff.acpi_rsdp_phys as usize) as *const u8)
     } else {
         None
     };
