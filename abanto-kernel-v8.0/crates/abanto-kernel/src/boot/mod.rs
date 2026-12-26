@@ -41,6 +41,28 @@ pub fn peek_handoff_header(raw_addr: u64) -> (u64, u32) {
     }
 }
 
+/// Returns a short static diagnostic reason describing why `raw_addr` failed validation.
+pub fn diagnose_handoff(raw_addr: u64) -> &'static str {
+    if raw_addr == 0 {
+        return "NULL";
+    }
+    if (raw_addr & 0x7) != 0 {
+        return "UNALIGNED";
+    }
+    let upper = raw_addr >> 47;
+    if upper != 0 && upper != 0x1_FFFF {
+        return "NON_CANONICAL";
+    }
+    let (magic, version) = peek_handoff_header(raw_addr);
+    if magic != ABANTO_BOOT_MAGIC {
+        return "BAD_MAGIC";
+    }
+    if version != ABANTO_BOOT_VERSION {
+        return "BAD_VERSION";
+    }
+    "OK"
+}
+
 /// Records and validates the `ABANTO-BOOT v1` handoff block passed in `RDI`.
 pub fn register_boot_handoff(raw_addr: u64) -> Option<&'static AbantoBootHandoff> {
     let effective_ptr = resolve_handoff_ptr(raw_addr)?;

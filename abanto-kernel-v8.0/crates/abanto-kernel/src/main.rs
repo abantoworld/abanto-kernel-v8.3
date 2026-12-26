@@ -39,16 +39,36 @@ pub unsafe extern "sysv64" fn _start(handoff_raw: u64) -> ! {
     kprintln!("  ABANTO-BOOT v1 | #![no_std] | Zero-Heap | Zero-Foreign");
     kprintln!("============================================================");
 
+    #[cfg(all(target_arch = "x86_64", not(kani)))]
+    let cr3_raw: u64 = unsafe {
+        let v: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags));
+        v
+    };
+    #[cfg(not(all(target_arch = "x86_64", not(kani))))]
+    let cr3_raw: u64 = 0;
+
     let (magic_raw, ver_raw) = boot::peek_handoff_header(handoff_raw);
     kprintln!(
-        "[BOOT] RDI={:#x} magic={:#x} ver={:#x}",
+        "[BOOT] RDI={:#x} CR3={:#x} magic={:#x} ver={:#x}",
         handoff_raw,
+        cr3_raw,
         magic_raw,
         ver_raw
     );
 
     let Some(handoff) = boot::register_boot_handoff(handoff_raw) else {
-        kprintln!("[BOOT] Invalid or missing ABANTO-BOOT v1 handoff in RDI.");
+        let reason = boot::diagnose_handoff(handoff_raw);
+        kprintln!(
+            "[BOOT] Invalid or missing ABANTO-BOOT v1 handoff in RDI (reason={} rdi={:#x} cr3={:#x} magic={:#x} ver={:#x} exp_magic={:#x} exp_ver={:#x}).",
+            reason,
+            handoff_raw,
+            cr3_raw,
+            magic_raw,
+            ver_raw,
+            boot::ABANTO_BOOT_MAGIC,
+            boot::ABANTO_BOOT_VERSION
+        );
         arch::cpu::halt_forever();
     };
 

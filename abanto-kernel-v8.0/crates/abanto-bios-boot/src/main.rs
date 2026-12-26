@@ -1256,6 +1256,8 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
 
     let magic_check = unsafe { core::ptr::read_volatile(&handoff.magic) };
     let ver_check = unsafe { core::ptr::read_volatile(&handoff.version) };
+    let va_magic_check = unsafe { core::ptr::read_volatile(handoff_va as *const u64) };
+    let va_ver_check = unsafe { core::ptr::read_volatile((handoff_va + 8) as *const u32) };
     serial_str("[ABANTO-BIOS] Handing off to abanto-kernel.akb @ ");
     serial_hex(entry_rip);
     serial_str(" rdi=");
@@ -1266,9 +1268,24 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     serial_hex(magic_check);
     serial_str(" ver=");
     serial_hex(ver_check as u64);
+    serial_str(" va_magic=");
+    serial_hex(va_magic_check);
+    serial_str(" va_ver=");
+    serial_hex(va_ver_check as u64);
     serial_str(" rsp=");
     serial_hex(kstack_top_va);
     serial_str("\n");
+
+    if magic_check != ABANTO_BOOT_MAGIC
+        || ver_check != ABANTO_BOOT_VERSION
+        || va_magic_check != ABANTO_BOOT_MAGIC
+        || va_ver_check != ABANTO_BOOT_VERSION
+    {
+        serial_str("[ABANTO-BIOS] FATAL: handoff magic/version mismatch across phys/HHDM before jmp!\n");
+        loop {
+            unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
 
     // Transfer control to abanto-kernel.akb using System V x86-64 ABI with pinned non-overlapping regs.
     unsafe {
