@@ -527,9 +527,9 @@ ap_sipi_trampoline_start:
     xor ecx, ecx
     cpuid
     test ecx, (1 << 26)
-    jz 1f
+    jz 5f
     or esi, (1 << 18)
-1:
+5:
     cmp edi, 7
     jb 2f
     mov eax, 7
@@ -735,9 +735,9 @@ pub unsafe extern "C" fn ap_trampoline_entry(_slot: *const ApBootSlot) -> ! {
             "cpuid",
             "mov r13d, ecx",         // Save CPUID.01H:ECX
             "test r13d, 0x04000000", // CPUID.01H:ECX[26] = XSAVE
-            "jz 1f",
+            "jz 5f",
             "or  esi, 0x00040000",   // CR4.OSXSAVE (bit 18)
-            "1:",
+            "5:",
             "cmp edi, 7",
             "jb 2f",
             "mov eax, 7",

@@ -413,7 +413,7 @@ pub unsafe fn restore_custom_block_device(dev: Option<CustomBlockDevice>) {
 }
 
 pub fn has_custom_block_device() -> bool {
-    unsafe { CUSTOM_BLOCK_DEVICE.is_some() }
+    unsafe { (*core::ptr::addr_of!(CUSTOM_BLOCK_DEVICE)).is_some() }
 }
 
 #[inline]
