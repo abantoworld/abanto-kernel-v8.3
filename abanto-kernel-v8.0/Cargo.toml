@@ -23,6 +23,7 @@ members = [
     "crates/abanto-sdk",
     "crates/driver-disk-setup",
     "crates/app-setup",
+    "crates/driver-nvme",
 ]
 
 [workspace.package]

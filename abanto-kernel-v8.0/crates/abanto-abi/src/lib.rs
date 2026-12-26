@@ -17,6 +17,7 @@ pub mod input_ring;
 pub mod module_format;
 pub mod module_lifecycle;
 pub mod net_ring;
+pub mod nvme_conduit;
 pub mod sovereign_call;
 
 /// Magic identifier: "ABNT81\0\0" in little-endian u64.

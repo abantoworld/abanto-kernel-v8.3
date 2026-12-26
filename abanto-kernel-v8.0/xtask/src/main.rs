@@ -64,6 +64,7 @@ const ADM_ID_PS2_MOUSE: u16 = 213;
 const ADM_ID_USB_XHCI_HID: u16 = 214;
 const ADM_ID_HYBRID_INPUT: u16 = 215;
 const ADM_ID_ASUTRA_GPU: u16 = 217;
+const ADM_ID_NVME: u16 = 218;
 const AEP_ID_CHROME: u16 = 203;
 const AEP_ID_KEYBOARD: u16 = 204;
 
@@ -664,6 +665,37 @@ fn run_build(root: &Path, opts: &BuildOptions) {
         );
     }
 
+    if !incremental || !build_dir.join("nvme.adm").exists() {
+        let nvme_ld = root.join("crates/driver-nvme/driver-adm.ld");
+        let nvme_flags = format!(
+            "-C link-arg=-T{} -C relocation-model=static -C code-model=small",
+            nvme_ld.display()
+        );
+        let nvme_elf = cargo_build_crate(
+            root,
+            "driver-nvme",
+            "x86_64-unknown-none",
+            opts.release,
+            &nvme_flags,
+        );
+        pack_adm_legacy_file(
+            &nvme_elf,
+            &build_dir.join("nvme.adm"),
+            ADM_ID_NVME,
+            0x1B36,
+            0x0010,
+        );
+    }
+
+    // Preserve persistent 16 MiB NVMe backing image across reboots (create only if absent).
+    let nvme_persist_img = build_dir.join("nvme_persist.img");
+    if !nvme_persist_img.exists() {
+        let f = fs::File::create(&nvme_persist_img).expect("create build/nvme_persist.img");
+        f.set_len(16 * 1024 * 1024)
+            .expect("size build/nvme_persist.img to 16 MiB");
+        println!("[xtask] Initialized persistent NVMe backing image: build/nvme_persist.img (16 MiB)");
+    }
+
     let kernel_bytes = fs::read(build_dir.join("abanto-kernel.akb")).expect("read abanto-kernel.akb");
     let os_bytes = fs::read(build_dir.join("abanto-os.aos")).expect("read abanto-os.aos");
     let gui_bytes = fs::read(build_dir.join("asutra-gui.aui")).expect("read asutra-gui.aui");
@@ -794,6 +826,15 @@ fn run_qemu(root: &Path) {
     } else {
         args.extend(["-vga".into(), "none".into(), "-device".into(), "virtio-gpu-pci".into()]);
     }
+    let nvme_persist_img = root.join("build/nvme_persist.img");
+    if !nvme_persist_img.exists() {
+        if let Some(parent) = nvme_persist_img.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let f = fs::File::create(&nvme_persist_img).expect("create build/nvme_persist.img");
+        f.set_len(16 * 1024 * 1024)
+            .expect("size build/nvme_persist.img to 16 MiB");
+    }
     args.extend([
         "-m".into(),
         "256M".into(),
@@ -801,6 +842,10 @@ fn run_qemu(root: &Path) {
         "4".into(),
         "-drive".into(),
         format!("format=raw,file={}", img.display()),
+        "-drive".into(),
+        format!("file={},if=none,id=nvm,format=raw", nvme_persist_img.display()),
+        "-device".into(),
+        "nvme,serial=ABANTO01,drive=nvm".into(),
         "-netdev".into(),
         "user,id=n0".into(),
         "-device".into(),

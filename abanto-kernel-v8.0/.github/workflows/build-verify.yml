@@ -127,6 +127,7 @@ jobs:
           set -euo pipefail
           rm -f serial.log
           set +e
+          test -f build/nvme_persist.img || truncate -s 16M build/nvme_persist.img
           timeout 25s qemu-system-x86_64 \
             -machine pc \
             -cpu Skylake-Server,+pku \
@@ -134,6 +135,8 @@ jobs:
             -m 256M \
             -smp 4 \
             -drive format=raw,file=build/abanto.img \
+            -drive file=build/nvme_persist.img,if=none,id=nvm,format=raw \
+            -device nvme,serial=ABANTO01,drive=nvm \
             -boot c \
             -display none \
             -serial file:serial.log \
@@ -158,5 +161,6 @@ jobs:
           name: abanto-kernel-build-and-boot-logs
           path: |
             abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/build/nvme_persist.img
             abanto-kernel-v8.0/serial.log
           if-no-files-found: warn

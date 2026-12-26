@@ -23,6 +23,7 @@ pub mod drivers;
 pub mod virtio_blk;
 
 pub mod afs;
+pub mod cow_vault;
 
 use abanto_abi::module_lifecycle::{
     format_abanto_uri, format_vfs_abs_path, AdmModuleFn, BlockIoOps, DriverContext, VfsOpKind,
@@ -152,9 +153,33 @@ extern "C" fn abanto_block_write_sector(ctx_ptr: *mut u8, lba: u64, in_buf: *con
     if rc >= 0 { 0 } else { rc as i32 }
 }
 
-/// Synchronous write-through flush callback.
+static mut NVME_VAULT_CONDUIT: cow_vault::SovereignNvmeConduit =
+    cow_vault::SovereignNvmeConduit::UNBOUND;
+
+/// Binds `abantofs.adm` to the isolated `nvme.adm` domain over zero-copy grant+conduit.
+pub fn bind_nvme_vault_conduit(peer_domain: u64, nsid: u32) -> i64 {
+    match cow_vault::SovereignNvmeConduit::bind_peer(peer_domain, nsid) {
+        Ok(conduit) => {
+            unsafe {
+                core::ptr::write(core::ptr::addr_of_mut!(NVME_VAULT_CONDUIT), conduit);
+            }
+            abanto_abi::sovereign_call::KernelVerdict::AkbOk.code()
+        }
+        Err(v) => v.code(),
+    }
+}
+
+/// Hardware write-cache flush callback emitting `NVME_OP_FLUSH` (`0x00`) over the conduit.
 extern "C" fn abanto_block_flush_epoch(_ctx_ptr: *mut u8) -> i32 {
-    0
+    let conduit = unsafe { &mut *core::ptr::addr_of_mut!(NVME_VAULT_CONDUIT) };
+    if !conduit.bound {
+        return 0;
+    }
+    use cow_vault::VaultConduitTransport;
+    match conduit.flush_barrier() {
+        Ok(()) => 0,
+        Err(v) => v.code() as i32,
+    }
 }
 
 /// `BlockDevice` adapter backed exclusively by `DriverContext.block_ops`.
