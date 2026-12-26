@@ -20,17 +20,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Verify SHA-256 sync between bundle scripts
+      - name: 2. Verify Dual-Bundle SHA-256 & Unpack 199 Files
         shell: bash
         run: |
           set -euo pipefail
-          HASH_ROOT="$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')"
-          HASH_PUB="$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')"
-          echo "abanto-kernel-v8.0.py:        ${HASH_ROOT}"
-          echo "public/abanto-kernel-v8.0.py: ${HASH_PUB}"
-          test "${HASH_ROOT}" = "${HASH_PUB}"
+          HASH_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
+          HASH_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
+          echo "Root Bundle SHA-256:   $HASH_ROOT"
+          echo "Public Bundle SHA-256: $HASH_PUB"
+          if [ "$HASH_ROOT" != "$HASH_PUB" ]; then
+            echo "::error::SHA-256 mismatch between abanto-kernel-v8.0.py and public/abanto-kernel-v8.0.py!"
+            exit 1
+          fi
           python3 abanto-kernel-v8.0.py verify
-          python3 public/abanto-kernel-v8.0.py verify
+          python3 abanto-kernel-v8.0.py init --force --yes
+          test -d abanto-kernel-v8.0
 
       - name: Install system build and QEMU dependencies
         shell: bash
@@ -57,11 +61,10 @@ jobs:
           cargo --version
           clang --version
 
-      - name: Extract workspace bundle and enforce zero alloc / std:: usage
+      - name: Enforce zero alloc / std:: usage
         shell: bash
         run: |
           set -euo pipefail
-          python3 abanto-kernel-v8.0.py init --force --yes
           python3 - <<'PY'
           import os, re, sys
 

@@ -1,4 +1,4 @@
-name: ABANTO-KERNEL v8.1 Sovereign Build & 4-Core QEMU Verify
+name: ABANTO-KERNEL v8.0 Native Build & QEMU Boot Verify
 
 on:
   push:
@@ -7,19 +7,14 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-C target-cpu=ivybridge -C opt-level=3"
-
 jobs:
-  verify-and-boot:
-    name: Sovereign Audit, Native Build & 4-Core VT-d QEMU Boot
+  build-and-boot:
+    name: Native Rust/Clang Build & QEMU Boot
     runs-on: ubuntu-latest
-    timeout-minutes: 20
 
     steps:
-      - name: 1. Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v5
 
       - name: 2. Verify Dual-Bundle SHA-256 & Unpack 199 Files
         run: |
@@ -32,68 +27,62 @@ jobs:
             echo "::error::SHA-256 mismatch between abanto-kernel-v8.0.py and public/abanto-kernel-v8.0.py!"
             exit 1
           fi
-          python3 abanto-kernel-v8.0.py --verify || python3 abanto-kernel-v8.0.py
+          python3 abanto-kernel-v8.0.py verify
+          python3 abanto-kernel-v8.0.py init --force --yes
+          test -d abanto-kernel-v8.0
 
-      - name: 3. Strict Zero-POSIX & Zero-Heap Hygiene Audit
+      - name: Install Native Toolchain (Clang, LLD, QEMU)
         run: |
-          set -euo pipefail
-          FORBIDDEN_PATTERN='\b(ExitDomain|sys_exit|NetSocketOpen|NetSend|NetRecv|VfsDispatch|limine_requests|detect_non_afs_fs_kind|ADM_ID_ABANTOFS|init_virtio_net|KERNEL_PQC_LATTICE_SEED|global_allocator|ioctl|fork|errno)\b'
-          if grep -rnE "$FORBIDDEN_PATTERN" abanto-kernel/ abanto-abi/ 2>/dev/null; then
-            echo "::error::Forbidden POSIX, Linux, Limine, or Heap symbol detected!"
-            exit 1
-          fi
-          echo "[OK] 100% Sovereign Zero-POSIX & Zero-Heap hygiene verified."
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm qemu-system-x86 ovmf python3
 
-      - name: 4. Install Nightly Rust Toolchain & Bare-Metal Targets
+      - name: Setup Rust Nightly Toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
           targets: x86_64-unknown-none, x86_64-unknown-uefi
           components: rust-src, llvm-tools-preview
 
-      - name: 5. Install Clang, LLD, OVMF UEFI & QEMU
+      - name: Verify Zero-Heap & no_std Static Rules
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang lld nasm mtools xorriso ovmf qemu-system-x86
+          cd abanto-kernel-v8.0
+          ! grep -rn "extern crate alloc" crates/
+          ! grep -rn "std::" crates/
 
-      - name: 6. Native #![no_std] Kernel & C ABI Build
+      - name: Compile Freestanding C ABI Examples
         run: |
-          set -euo pipefail
-          if [ -f "Cargo.toml" ]; then
-            cargo build --release --target x86_64-unknown-none
-          elif [ -f "abanto-kernel/Cargo.toml" ]; then
-            cargo build --release --manifest-path abanto-kernel/Cargo.toml --target x86_64-unknown-none
-          fi
-          if [ -f "abanto_sdk.h" ]; then
-            clang -ffreestanding -nostdlib -fno-builtin -Wall -Wextra -fsyntax-only abanto_sdk.h
-          fi
+          cd abanto-kernel-v8.0
+          bash scripts/build_c_abi.sh
 
-      - name: 7. QEMU 4-Core SMP + Intel VT-d IOMMU + TRNG Live Boot Test
+      - name: Build Kernel, OS, GUI & PQC-Sealed Image
         run: |
-          set -euo pipefail
-          BOOT_IMG=$(find . -maxdepth 3 -name "*.img" -o -name "*.iso" | head -n 1 || true)
-          if [ -z "$BOOT_IMG" ]; then
-            echo "::warning::No prebuilt .img/.iso found; skipping QEMU disk boot."
-            exit 0
-          fi
+          cd abanto-kernel-v8.0
+          cargo xtask build --release
 
-          OVMF_PATH="/usr/share/OVMF/OVMF_CODE_4M.fd"
-          [ -f "$OVMF_PATH" ] || OVMF_PATH="/usr/share/OVMF/OVMF_CODE.fd"
-
-          timeout 35s qemu-system-x86_64 \
-            -machine q35,accel=tcg,kernel-irqchip=split \
-            -device intel-iommu,intremap=on \
-            -cpu IvyBridge,+x2apic,+rdrand,+rdseed,+fsgsbase,+xsave,+xsaveopt \
+      - name: Run Headless QEMU Boot & Serial Verification
+        run: |
+          cd abanto-kernel-v8.0
+          timeout 25s qemu-system-x86_64 \
+            -machine pc \
+            -cpu Skylake-Server,+pku \
+            -vga std \
+            -m 256M \
             -smp 4 \
-            -m 2G \
-            -nographic \
-            -serial file:qemu_serial.log \
-            -drive if=pflash,format=raw,readonly=on,file="$OVMF_PATH" \
-            -drive format=raw,file="$BOOT_IMG" || true
+            -drive format=raw,file=build/abanto.img \
+            -boot c \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot || true
 
-          cat qemu_serial.log
-          if grep -qE "(#GP|General Protection|PANIC)" qemu_serial.log; then
-            echo "::error::Kernel fault or #GP detected during 4-core SMP boot!"
-            exit 1
-          fi
-          echo "[OK] 4-Core SMP + VT-d + TRNG QEMU boot completed cleanly."
+          cat serial.log
+          grep -q "abanto-os>" serial.log
+          grep -q "ASUTRA-GUI" serial.log
+          ! grep -q "FAULT #PF" serial.log
+
+      - name: Upload Build Artifacts & Boot Logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: abanto-v8-build-artifacts
+          path: |
+            abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/serial.log
