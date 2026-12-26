@@ -10,13 +10,17 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use abanto_abi::boot_handoff::{
+    AbantoBootHandoff, BootCapsule, BootCoreSlot, BootTopologyMode, CapsuleRole, PhysMemorySpan,
+    ScanoutSurface, SpanKind, ABANTO_BOOT_MAGIC, ABANTO_BOOT_VERSION, CAPSULE_NAME_BYTES,
+    MAX_BOOT_CAPSULES, MAX_BOOT_CORES, MAX_BOOT_MEMORY_SPANS,
+};
 use abanto_abi::module_format::{
-    AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
+    fnv1a_64, AbantoModuleHeader, ABANTO_KERNEL_BASE_VA, MODULE_TYPE_KERNEL,
 };
 use core::arch::global_asm;
 use core::mem::size_of;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const HHDM_BASE: u64 = 0xFFFF_8000_0000_0000;
 const PML4_PHYS: u64 = 0x0010_0000;
@@ -709,111 +713,6 @@ struct VbeBootInfo {
     bpp: u32,
 }
 
-// ABANTO-BOOT v1 handoff structs matching `abanto-abi/src/boot_handoff.rs`
-#[repr(C)]
-struct LimineHhdmResp {
-    revision: u64,
-    offset: u64,
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct LimineMemmapEntry {
-    base: u64,
-    length: u64,
-    kind: u64,
-}
-
-#[repr(C)]
-struct LimineMemmapResp {
-    revision: u64,
-    entry_count: u64,
-    entries: *const *const LimineMemmapEntry,
-}
-
-#[repr(C)]
-struct LimineFb {
-    address: *mut u8,
-    width: u64,
-    height: u64,
-    pitch: u64,
-    bpp: u16,
-    memory_model: u8,
-    red_mask_size: u8,
-    red_mask_shift: u8,
-    green_mask_size: u8,
-    green_mask_shift: u8,
-    blue_mask_size: u8,
-    blue_mask_shift: u8,
-    unused: [u8; 7],
-    edid_size: u64,
-    edid: *const u8,
-}
-
-#[repr(C)]
-struct LimineFbResp {
-    revision: u64,
-    framebuffer_count: u64,
-    framebuffers: *const *const LimineFb,
-}
-
-#[repr(C)]
-struct LimineRsdpResp {
-    revision: u64,
-    address: *const u8,
-}
-
-#[repr(C)]
-struct LimineFile {
-    revision: u64,
-    address: *const u8,
-    size: u64,
-    path: *const u8,
-    cmdline: *const u8,
-    media_type: u32,
-    unused: u32,
-    tftp_ip: u32,
-    tftp_port: u32,
-    partition_index: u32,
-    mbr_disk_id: u32,
-    gpt_disk_uuid: [u32; 4],
-    gpt_part_uuid: [u32; 4],
-    part_uuid: [u32; 4],
-}
-
-#[repr(C)]
-struct LimineModuleResp {
-    revision: u64,
-    module_count: u64,
-    modules: *const *const LimineFile,
-}
-
-#[repr(C)]
-struct LimineExecAddrResp {
-    revision: u64,
-    physical_base: u64,
-    virtual_base: u64,
-}
-
-#[repr(C)]
-struct LimineSmpInfo {
-    processor_id: u32,
-    lapic_id: u32,
-    reserved: u64,
-    goto_address: AtomicU64,
-    extra_argument: AtomicU64,
-}
-
-#[repr(C)]
-struct LimineSmpResp {
-    revision: u64,
-    flags: u64,
-    bsp_lapic_id: u32,
-    _pad: u32,
-    cpu_count: u64,
-    cpus: *const *mut LimineSmpInfo,
-}
-
 struct BumpAlloc {
     next_phys: u64,
 }
@@ -828,26 +727,34 @@ impl BumpAlloc {
         }
         addr
     }
+}
 
-    fn alloc_bytes<T>(&mut self, val: T) -> *mut T {
-        let align = core::mem::align_of::<T>().max(8) as u64;
-        let addr = (self.next_phys + align - 1) & !(align - 1);
-        self.next_phys = addr + size_of::<T>() as u64;
-        let ptr = addr as *mut T;
-        unsafe { core::ptr::write(ptr, val) };
-        ptr
+fn push_capsule(
+    handoff: &mut AbantoBootHandoff,
+    phys_addr: u64,
+    byte_len: u64,
+    role: CapsuleRole,
+    uri: &[u8],
+) {
+    let idx = handoff.capsule_count as usize;
+    if idx >= MAX_BOOT_CAPSULES || phys_addr == 0 || byte_len == 0 {
+        return;
     }
-
-    fn alloc_str(&mut self, s: &[u8]) -> *const u8 {
-        let addr = self.next_phys;
-        self.next_phys += (s.len() as u64 + 1 + 7) & !7;
-        let dst = addr as *mut u8;
-        unsafe {
-            core::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
-            *dst.add(s.len()) = 0;
-        }
-        dst
-    }
+    let payload = unsafe { core::slice::from_raw_parts(phys_addr as *const u8, byte_len as usize) };
+    let mut name = [0u8; CAPSULE_NAME_BYTES];
+    let nlen = uri.len().min(CAPSULE_NAME_BYTES);
+    name[..nlen].copy_from_slice(&uri[..nlen]);
+    handoff.capsules[idx] = BootCapsule {
+        phys_addr,
+        byte_len,
+        fnv64_digest: fnv1a_64(payload),
+        role,
+        name_len: nlen as u8,
+        flags: 0,
+        reserved: 0,
+        name,
+    };
+    handoff.capsule_count = (idx + 1) as u32;
 }
 
 #[inline(always)]
@@ -956,7 +863,11 @@ fn find_acpi_rsdp() -> Option<u64> {
     None
 }
 
-fn discover_madt_lapics(rsdp_phys: u64, out_ids: &mut [u32; 64]) -> (u32, usize) {
+fn discover_madt_lapics(
+    rsdp_phys: u64,
+    out_ids: &mut [u32; MAX_BOOT_CORES],
+    out_uids: &mut [u32; MAX_BOOT_CORES],
+) -> (u32, usize) {
     let mut lapic_base = 0xFEE0_0000u32;
     let mut count = 0usize;
 
@@ -1008,11 +919,13 @@ fn discover_madt_lapics(rsdp_phys: u64, out_ids: &mut [u32; 64]) -> (u32, usize)
             if rec_len < 2 || off + rec_len > total_len {
                 break;
             }
-            if rec_type == 0 && rec_len >= 8 && count < out_ids.len() {
+            if rec_type == 0 && rec_len >= 8 && count < MAX_BOOT_CORES {
+                let acpi_uid = unsafe { *((madt_phys + off as u64 + 2) as *const u8) } as u32;
                 let apic_id = unsafe { *((madt_phys + off as u64 + 3) as *const u8) } as u32;
                 let flags = unsafe { core::ptr::read_unaligned((madt_phys + off as u64 + 4) as *const u32) };
                 if (flags & 1) != 0 || (flags & 2) != 0 {
                     out_ids[count] = apic_id;
+                    out_uids[count] = acpi_uid;
                     count += 1;
                 }
             }
@@ -1023,6 +936,7 @@ fn discover_madt_lapics(rsdp_phys: u64, out_ids: &mut [u32; 64]) -> (u32, usize)
     if count == 0 {
         let bsp = unsafe { (core::ptr::read_volatile((lapic_base as u64 + 0x20) as *const u32) >> 24) & 0xFF };
         out_ids[0] = bsp;
+        out_uids[0] = 0;
         count = 1;
     }
 
@@ -1095,164 +1009,6 @@ fn install_stage2_safety_idt() {
     }
 }
 
-static AP_LAPIC_BASE: AtomicU64 = AtomicU64::new(0xFEE0_0000);
-static AP_READY_COUNT: AtomicU32 = AtomicU32::new(0);
-static AP_STACK_LOCK: AtomicBool = AtomicBool::new(false);
-static mut AP_TABLE_PTR: *const *mut LimineSmpInfo = core::ptr::null();
-static mut AP_TABLE_LEN: usize = 0;
-
-extern "C" fn ap_wait_loop(_slot_idx: u32) -> ! {
-    while AP_STACK_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    let lapic_base = AP_LAPIC_BASE.load(Ordering::Relaxed);
-    let my_lapic = unsafe { (core::ptr::read_volatile((lapic_base + 0x20) as *const u32) >> 24) & 0xFF };
-    let mut info_ptr: *mut LimineSmpInfo = core::ptr::null_mut();
-
-    unsafe {
-        let len = AP_TABLE_LEN;
-        for i in 0..len {
-            let candidate = *AP_TABLE_PTR.add(i);
-            if !candidate.is_null() && (*candidate).lapic_id == my_lapic {
-                info_ptr = candidate;
-                break;
-            }
-        }
-    }
-    AP_STACK_LOCK.store(false, Ordering::Release);
-    AP_READY_COUNT.fetch_add(1, Ordering::AcqRel);
-
-    if info_ptr.is_null() {
-        loop {
-            unsafe { core::arch::asm!("cli; hlt") };
-        }
-    }
-
-    loop {
-        let target = unsafe { (*info_ptr).goto_address.load(Ordering::Acquire) };
-        if target != 0 {
-            let fn_ptr: extern "C" fn(*const LimineSmpInfo) -> ! =
-                unsafe { core::mem::transmute(target) };
-            fn_ptr(info_ptr);
-        }
-        core::hint::spin_loop();
-    }
-}
-
-fn wake_smp_cores(
-    alloc: &mut BumpAlloc,
-    lapic_base: u32,
-    lapic_ids: &[u32],
-) -> *const LimineSmpResp {
-    let bsp_lapic = unsafe { (core::ptr::read_volatile((lapic_base as u64 + 0x20) as *const u32) >> 24) & 0xFF };
-    let count = lapic_ids.len().min(64);
-    let ptrs_phys = alloc.alloc_pages(1) as *mut *mut LimineSmpInfo;
-    let mut ap_count = 0u32;
-
-    for (i, &id) in lapic_ids.iter().take(count).enumerate() {
-        let info = alloc.alloc_bytes(LimineSmpInfo {
-            processor_id: i as u32,
-            lapic_id: id,
-            reserved: 0,
-            goto_address: AtomicU64::new(0),
-            extra_argument: AtomicU64::new(0),
-        });
-        unsafe {
-            *ptrs_phys.add(i) = info;
-        }
-        if id != bsp_lapic {
-            ap_count += 1;
-        }
-    }
-
-    unsafe {
-        AP_LAPIC_BASE.store(lapic_base as u64, Ordering::Release);
-        AP_TABLE_PTR = ptrs_phys as *const *mut LimineSmpInfo;
-        AP_TABLE_LEN = count;
-    }
-
-    if ap_count > 0 {
-        let ap_stack_pool_phys = alloc.alloc_pages((ap_count as usize) * 4);
-        let ap_stack_pool_va = HHDM_BASE + ap_stack_pool_phys;
-
-        unsafe {
-            let tramp_src = core::ptr::addr_of!(ap_trampoline_start);
-            let tramp_end = core::ptr::addr_of!(ap_trampoline_end);
-            let tramp_len = (tramp_end as usize) - (tramp_src as usize);
-            if tramp_len > 0x200 {
-                serial_str("[ABANTO-BIOS] AP trampoline exceeds 512B window; skipping SMP wakeup\n");
-                let resp = alloc.alloc_bytes(LimineSmpResp {
-                    revision: 0,
-                    flags: 0,
-                    bsp_lapic_id: bsp_lapic,
-                    _pad: 0,
-                    cpu_count: 1,
-                    cpus: (HHDM_BASE + ptrs_phys as u64) as *const *mut LimineSmpInfo,
-                });
-                return (HHDM_BASE + resp as u64) as *const LimineSmpResp;
-            }
-            core::ptr::copy_nonoverlapping(tramp_src, 0x7000 as *mut u8, tramp_len);
-            core::ptr::write_volatile(0x7200 as *mut u64, PML4_PHYS);
-            core::ptr::write_volatile(0x7208 as *mut u64, ap_wait_loop as *const () as u64);
-            let gdt_desc_src = core::ptr::addr_of!(stage2_gdt_desc);
-            core::ptr::copy_nonoverlapping(gdt_desc_src, 0x7210 as *mut u8, 6);
-            core::ptr::write_volatile(0x7220 as *mut u64, ap_stack_pool_va);
-            core::ptr::write_volatile(0x7228 as *mut u32, 0);
-            core::ptr::write_volatile(0x722C as *mut u32, ap_count);
-        }
-
-        let icr_low = (lapic_base as u64 + 0x300) as *mut u32;
-        let icr_high = (lapic_base as u64 + 0x310) as *mut u32;
-
-        for &id in lapic_ids.iter().take(count) {
-            if id == bsp_lapic {
-                continue;
-            }
-            unsafe {
-                // INIT IPI
-                core::ptr::write_volatile(icr_high, id << 24);
-                core::ptr::write_volatile(icr_low, 0x0000_4500);
-                for _ in 0..200_000 {
-                    core::hint::spin_loop();
-                }
-                // Startup IPI #1 (vector 0x07 -> 0x7000)
-                core::ptr::write_volatile(icr_high, id << 24);
-                core::ptr::write_volatile(icr_low, 0x0000_4607);
-                for _ in 0..100_000 {
-                    core::hint::spin_loop();
-                }
-                // Startup IPI #2
-                core::ptr::write_volatile(icr_high, id << 24);
-                core::ptr::write_volatile(icr_low, 0x0000_4607);
-            }
-        }
-
-        for _ in 0..2_000_000 {
-            if AP_READY_COUNT.load(Ordering::Acquire) >= ap_count {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        serial_str("[ABANTO-BIOS] SMP APs ready=");
-        serial_hex(AP_READY_COUNT.load(Ordering::Acquire) as u64);
-        serial_str("/");
-        serial_hex(ap_count as u64);
-        serial_str("\n");
-    }
-
-    let resp = alloc.alloc_bytes(LimineSmpResp {
-        revision: 0,
-        flags: 0,
-        bsp_lapic_id: bsp_lapic,
-        _pad: 0,
-        cpu_count: count as u64,
-        cpus: (HHDM_BASE + ptrs_phys as u64) as *const *mut LimineSmpInfo,
-    });
-    (HHDM_BASE + resp as u64) as *const LimineSmpResp
-}
 
 #[no_mangle]
 pub extern "C" fn stage2_64_rust_entry() -> ! {
@@ -1350,344 +1106,85 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     unsafe {
         core::arch::asm!("mov cr3, {}", in(reg) PML4_PHYS, options(nostack));
     }
-    serial_str("[ABANTO-BIOS] Higher-half kernel mapped; building Limine handoff...\n");
-
-    // Build Limine-compatible response structs in HHDM
-    let hhdm_resp = alloc.alloc_bytes(LimineHhdmResp {
-        revision: 0,
-        offset: HHDM_BASE,
-    });
-    let hhdm_resp_va = HHDM_BASE + hhdm_resp as u64;
-
-    let exec_resp = alloc.alloc_bytes(LimineExecAddrResp {
-        revision: 0,
-        physical_base: kernel_phys_base,
-        virtual_base: virt_min,
-    });
-    let exec_resp_va = HHDM_BASE + exec_resp as u64;
+    serial_str("[ABANTO-BIOS] Higher-half kernel mapped; building ABANTO-BOOT v1 handoff...\n");
 
     let rsdp_phys = find_acpi_rsdp().unwrap_or(0);
-    let rsdp_resp_va = if rsdp_phys != 0 {
-        let r = alloc.alloc_bytes(LimineRsdpResp {
-            revision: 0,
-            address: (HHDM_BASE + rsdp_phys) as *const u8,
-        });
-        HHDM_BASE + r as u64
+
+    // Allocate zeroed, page-aligned ABANTO-BOOT v1 handoff in persistent RAM below reserved_end.
+    let handoff_pages = (size_of::<AbantoBootHandoff>() + 4095) / 4096;
+    let handoff_phys = alloc.alloc_pages(handoff_pages);
+    let handoff_va = HHDM_BASE + handoff_phys;
+    let handoff = unsafe { &mut *(handoff_phys as *mut AbantoBootHandoff) };
+
+    handoff.magic = ABANTO_BOOT_MAGIC;
+    handoff.version = ABANTO_BOOT_VERSION;
+    handoff.topology = BootTopologyMode::PureHybridMultiDomain;
+    handoff.hhdm_offset = HHDM_BASE;
+    handoff.acpi_rsdp_phys = rsdp_phys;
+    handoff.scanout = if vbe.phys_base != 0 && vbe.width > 0 && vbe.height > 0 {
+        ScanoutSurface {
+            phys_base: vbe.phys_base,
+            virt_base: HHDM_BASE + vbe.phys_base,
+            width: vbe.width,
+            height: vbe.height,
+            pitch_bytes: vbe.pitch,
+            bits_per_pixel: vbe.bpp as u16,
+            format_tag: 1, // BGRX8888
+        }
     } else {
-        0
+        ScanoutSurface::EMPTY
     };
 
-    let fb_resp_va = if vbe.phys_base != 0 && vbe.width > 0 {
-        let fb = alloc.alloc_bytes(LimineFb {
-            address: (HHDM_BASE + vbe.phys_base) as *mut u8,
-            width: vbe.width as u64,
-            height: vbe.height as u64,
-            pitch: vbe.pitch as u64,
-            bpp: vbe.bpp as u16,
-            memory_model: 1,
-            red_mask_size: 8,
-            red_mask_shift: 16,
-            green_mask_size: 8,
-            green_mask_shift: 8,
-            blue_mask_size: 8,
-            blue_mask_shift: 0,
-            unused: [0; 7],
-            edid_size: 0,
-            edid: core::ptr::null(),
-        });
-        let fb_arr = alloc.alloc_bytes((HHDM_BASE + fb as u64) as *const LimineFb);
-        let resp = alloc.alloc_bytes(LimineFbResp {
-            revision: 0,
-            framebuffer_count: 1,
-            framebuffers: (HHDM_BASE + fb_arr as u64) as *const *const LimineFb,
-        });
-        HHDM_BASE + resp as u64
-    } else {
-        0
-    };
+    // Stage sovereign boot capsules (bounded by MAX_BOOT_CAPSULES = 24, CAPSULE_NAME_BYTES = 32).
+    push_capsule(handoff, OS_LOAD_PHYS, manifest.os_bytes, CapsuleRole::DomainSupervisor, b"abanto://boot/abanto-os.aos");
+    push_capsule(handoff, GUI_LOAD_PHYS, manifest.gui_bytes, CapsuleRole::SpatialCompositor, b"abanto://boot/asutra-gui.aui");
+    push_capsule(handoff, ADM_V1_LOAD_PHYS, manifest.adm_v1_bytes, CapsuleRole::HardwareModule, b"abanto://samples/audio.adm");
+    push_capsule(handoff, ADM_V2_LOAD_PHYS, manifest.adm_v2_bytes, CapsuleRole::HardwareModule, b"abanto://samples/audio_v2.adm");
+    push_capsule(handoff, AEP_VIDEO_LOAD_PHYS, manifest.aep_video_bytes, CapsuleRole::UserSandboxApp, b"abanto://samples/videoplayer.aep");
+    push_capsule(handoff, AEP_FIREFOX_LOAD_PHYS, manifest.aep_firefox_bytes, CapsuleRole::UserSandboxApp, b"abanto://samples/firefox.aep");
+    push_capsule(handoff, ADM_ABANTOFS_LOAD_PHYS, manifest.adm_abantofs_bytes, CapsuleRole::HardwareModule, b"abanto://samples/abantofs.adm");
+    push_capsule(handoff, ADM_ABANTOFS_V25_LOAD_PHYS, manifest.adm_abantofs_v25_bytes, CapsuleRole::HardwareModule, b"abanto://updates/afs_v25.adm");
+    push_capsule(handoff, ADM_ATA_AHCI_LOAD_PHYS, manifest.adm_ata_ahci_bytes, CapsuleRole::HardwareModule, b"abanto://samples/ata_ahci.adm");
+    push_capsule(handoff, ADM_NETSTACK_LOAD_PHYS, manifest.adm_netstack_bytes, CapsuleRole::HardwareModule, b"abanto://samples/netstack.adm");
+    push_capsule(handoff, ADM_ASUTRA_GPU_LOAD_PHYS, manifest.adm_asutra_gpu_bytes, CapsuleRole::HardwareModule, b"abanto://samples/asutra_gpu.adm");
 
-    // Modules: abanto-os.aos & asutra-gui.aui
-    let os_path = alloc.alloc_str(b"/boot/abanto-os.aos");
-    let os_cmd = alloc.alloc_str(b"role=abanto-os tier=3,5 ext=aos");
-    let os_file = alloc.alloc_bytes(LimineFile {
-        revision: 0,
-        address: (HHDM_BASE + OS_LOAD_PHYS) as *const u8,
-        size: manifest.os_bytes,
-        path: (HHDM_BASE + os_path as u64) as *const u8,
-        cmdline: (HHDM_BASE + os_cmd as u64) as *const u8,
-        media_type: 0,
-        unused: 0,
-        tftp_ip: 0,
-        tftp_port: 0,
-        partition_index: 0,
-        mbr_disk_id: 0,
-        gpt_disk_uuid: [0; 4],
-        gpt_part_uuid: [0; 4],
-        part_uuid: [0; 4],
-    });
-
-    let gui_path = alloc.alloc_str(b"/boot/asutra-gui.aui");
-    let gui_cmd = alloc.alloc_str(b"role=asutra-gui tier=6 ext=aui");
-    let gui_file = alloc.alloc_bytes(LimineFile {
-        revision: 0,
-        address: (HHDM_BASE + GUI_LOAD_PHYS) as *const u8,
-        size: manifest.gui_bytes,
-        path: (HHDM_BASE + gui_path as u64) as *const u8,
-        cmdline: (HHDM_BASE + gui_cmd as u64) as *const u8,
-        media_type: 0,
-        unused: 0,
-        tftp_ip: 0,
-        tftp_port: 0,
-        partition_index: 0,
-        mbr_disk_id: 0,
-        gpt_disk_uuid: [0; 4],
-        gpt_part_uuid: [0; 4],
-        part_uuid: [0; 4],
-    });
-
-    let mod_arr_phys = alloc.alloc_pages(1) as *mut *const LimineFile;
-    let mut mod_cnt = 2usize;
-    unsafe {
-        *mod_arr_phys.add(0) = (HHDM_BASE + os_file as u64) as *const LimineFile;
-        *mod_arr_phys.add(1) = (HHDM_BASE + gui_file as u64) as *const LimineFile;
-    }
-
-    if manifest.adm_v1_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/audio.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_V1_LOAD_PHYS) as *const u8,
-            size: manifest.adm_v1_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_v2_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/audio_v2.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_V2_LOAD_PHYS) as *const u8,
-            size: manifest.adm_v2_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.aep_video_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/videoplayer.aep");
-        let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + AEP_VIDEO_LOAD_PHYS) as *const u8,
-            size: manifest.aep_video_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.aep_firefox_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/firefox.aep");
-        let c = alloc.alloc_str(b"role=aep-catalog ext=aep");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + AEP_FIREFOX_LOAD_PHYS) as *const u8,
-            size: manifest.aep_firefox_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_abantofs_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/abantofs.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_ABANTOFS_LOAD_PHYS) as *const u8,
-            size: manifest.adm_abantofs_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_abantofs_v25_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://updates/abantofs_v25.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_ABANTOFS_V25_LOAD_PHYS) as *const u8,
-            size: manifest.adm_abantofs_v25_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_ata_ahci_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/ata_ahci.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_ATA_AHCI_LOAD_PHYS) as *const u8,
-            size: manifest.adm_ata_ahci_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_netstack_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/netstack.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_NETSTACK_LOAD_PHYS) as *const u8,
-            size: manifest.adm_netstack_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    if manifest.adm_asutra_gpu_bytes > 0 {
-        let p = alloc.alloc_str(b"abanto://samples/asutra_gpu.adm");
-        let c = alloc.alloc_str(b"role=adm-catalog ext=adm");
-        let f = alloc.alloc_bytes(LimineFile {
-            revision: 0,
-            address: (HHDM_BASE + ADM_ASUTRA_GPU_LOAD_PHYS) as *const u8,
-            size: manifest.adm_asutra_gpu_bytes,
-            path: (HHDM_BASE + p as u64) as *const u8,
-            cmdline: (HHDM_BASE + c as u64) as *const u8,
-            media_type: 0,
-            unused: 0,
-            tftp_ip: 0,
-            tftp_port: 0,
-            partition_index: 0,
-            mbr_disk_id: 0,
-            gpt_disk_uuid: [0; 4],
-            gpt_part_uuid: [0; 4],
-            part_uuid: [0; 4],
-        });
-        unsafe { *mod_arr_phys.add(mod_cnt) = (HHDM_BASE + f as u64) as *const LimineFile };
-        mod_cnt += 1;
-    }
-
-    let mod_resp = alloc.alloc_bytes(LimineModuleResp {
-        revision: 0,
-        module_count: mod_cnt as u64,
-        modules: (HHDM_BASE + mod_arr_phys as u64) as *const *const LimineFile,
-    });
-    let mod_resp_va = HHDM_BASE + mod_resp as u64;
-
-    // SMP wakeup via ACPI MADT
-    let mut lapic_ids = [0u32; 64];
+    // Discover SMP topology from ACPI MADT; kernel `init_smp_cores` executes AP INIT-SIPI-SIPI.
+    let mut lapic_ids = [0u32; MAX_BOOT_CORES];
+    let mut acpi_uids = [0u32; MAX_BOOT_CORES];
     let (lapic_base, cpu_count) = if rsdp_phys != 0 {
-        discover_madt_lapics(rsdp_phys, &mut lapic_ids)
+        discover_madt_lapics(rsdp_phys, &mut lapic_ids, &mut acpi_uids)
     } else {
         let bsp = unsafe { (core::ptr::read_volatile(0xFEE0_0020 as *const u32) >> 24) & 0xFF };
         lapic_ids[0] = bsp;
         (0xFEE0_0000, 1)
     };
-    let smp_resp_va = wake_smp_cores(&mut alloc, lapic_base, &lapic_ids[..cpu_count]) as u64;
+    let bsp_lapic = unsafe { (core::ptr::read_volatile((lapic_base as u64 + 0x20) as *const u32) >> 24) & 0xFF };
+    handoff.bsp_lapic_id = bsp_lapic;
+    let core_n = cpu_count.min(MAX_BOOT_CORES);
+    for i in 0..core_n {
+        let is_bsp = lapic_ids[i] == bsp_lapic;
+        handoff.cores[i] = BootCoreSlot {
+            lapic_id: lapic_ids[i],
+            acpi_uid: acpi_uids[i],
+            flags: if is_bsp { 0b11 } else { 0b01 },
+            reserved: 0,
+        };
+    }
+    handoff.core_count = core_n as u32;
 
-    // Allocate 64 KiB kernel stack & finalize Memmap after all bump allocations.
-    // Reserve 1 MiB headroom so kernel's frame bitmap never overwrites memmap response structs.
+    // Allocate 64 KiB kernel stack & finalize E820 spans after all bump allocations.
+    // Reserve 1 MiB headroom so kernel's frame bitmap never overwrites boot handoff or capsules.
     let kstack_phys = alloc.alloc_pages(16);
     let kstack_top_va = HHDM_BASE + kstack_phys + 16 * 4096;
 
     let reserved_end = (alloc.next_phys + 0x10_0000 + 0xFFFF) & !0xFFFF;
     let e820_count = unsafe { core::ptr::read_volatile(E820_COUNT_ADDR as *const u32) } as usize;
-    let mm_ptrs = alloc.alloc_pages(1) as *mut *const LimineMemmapEntry;
-    let mut mm_out = 0usize;
+    let mut span_out = 0usize;
 
-    for i in 0..e820_count.min(64) {
+    for i in 0..e820_count.min(MAX_BOOT_MEMORY_SPANS) {
+        if span_out >= MAX_BOOT_MEMORY_SPANS {
+            break;
+        }
         let e = unsafe {
             core::ptr::read_unaligned((E820_ENTRIES_ADDR + i * size_of::<E820Entry>()) as *const E820Entry)
         };
@@ -1697,90 +1194,69 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
         if e.kind == 1 {
             let end = e.base.saturating_add(e.length);
             if end <= reserved_end {
-                let ent = alloc.alloc_bytes(LimineMemmapEntry {
-                    base: e.base,
-                    length: e.length,
-                    kind: 6, // MEMMAP_KERNEL_AND_MODULES
-                });
-                unsafe { *mm_ptrs.add(mm_out) = (HHDM_BASE + ent as u64) as *const LimineMemmapEntry };
-                mm_out += 1;
+                handoff.spans[span_out] = PhysMemorySpan {
+                    base_phys: e.base,
+                    byte_len: e.length,
+                    kind: SpanKind::NucleusImage,
+                    numa_domain: 0,
+                    flags: 0,
+                };
+                span_out += 1;
             } else if e.base < reserved_end {
-                let ent1 = alloc.alloc_bytes(LimineMemmapEntry {
-                    base: e.base,
-                    length: reserved_end - e.base,
-                    kind: 6,
-                });
-                unsafe { *mm_ptrs.add(mm_out) = (HHDM_BASE + ent1 as u64) as *const LimineMemmapEntry };
-                mm_out += 1;
-
-                let ent2 = alloc.alloc_bytes(LimineMemmapEntry {
-                    base: reserved_end,
-                    length: end - reserved_end,
-                    kind: 0, // MEMMAP_USABLE
-                });
-                unsafe { *mm_ptrs.add(mm_out) = (HHDM_BASE + ent2 as u64) as *const LimineMemmapEntry };
-                mm_out += 1;
+                handoff.spans[span_out] = PhysMemorySpan {
+                    base_phys: e.base,
+                    byte_len: reserved_end - e.base,
+                    kind: SpanKind::NucleusImage,
+                    numa_domain: 0,
+                    flags: 0,
+                };
+                span_out += 1;
+                if span_out < MAX_BOOT_MEMORY_SPANS {
+                    handoff.spans[span_out] = PhysMemorySpan {
+                        base_phys: reserved_end,
+                        byte_len: end - reserved_end,
+                        kind: SpanKind::UsableDram,
+                        numa_domain: 0,
+                        flags: 0,
+                    };
+                    span_out += 1;
+                }
             } else {
-                let ent = alloc.alloc_bytes(LimineMemmapEntry {
-                    base: e.base,
-                    length: e.length,
-                    kind: 0,
-                });
-                unsafe { *mm_ptrs.add(mm_out) = (HHDM_BASE + ent as u64) as *const LimineMemmapEntry };
-                mm_out += 1;
+                handoff.spans[span_out] = PhysMemorySpan {
+                    base_phys: e.base,
+                    byte_len: e.length,
+                    kind: SpanKind::UsableDram,
+                    numa_domain: 0,
+                    flags: 0,
+                };
+                span_out += 1;
             }
         } else {
-            let ent = alloc.alloc_bytes(LimineMemmapEntry {
-                base: e.base,
-                length: e.length,
-                kind: 1, // MEMMAP_RESERVED
-            });
-            unsafe { *mm_ptrs.add(mm_out) = (HHDM_BASE + ent as u64) as *const LimineMemmapEntry };
-            mm_out += 1;
-        }
-    }
-
-    let mm_resp = alloc.alloc_bytes(LimineMemmapResp {
-        revision: 0,
-        entry_count: mm_out as u64,
-        entries: (HHDM_BASE + mm_ptrs as u64) as *const *const LimineMemmapEntry,
-    });
-    let mm_resp_va = HHDM_BASE + mm_resp as u64;
-
-    // Patch `ABANTO-BOOT v1 handoff (RDI)` in loaded kernel virtual memory
-    let scan_end = (virt_min + 64 * 1024).min(virt_max);
-    let mut scan = virt_min;
-    while scan + 48 <= scan_end {
-        let w0 = unsafe { core::ptr::read_unaligned(scan as *const u64) };
-        let w1 = unsafe { core::ptr::read_unaligned((scan + 8) as *const u64) };
-        if w0 == 0xf956_2b2d_5c95_a6c8 && w1 == 0x6a7b_3849_4453_6bdc {
-            unsafe { core::ptr::write_volatile((scan + 16) as *mut u64, 0) };
-        } else if w0 == 0xc7b1_dd30_df4c_8b88 && w1 == 0x0a82_e883_a194_f07b {
-            let id2 = unsafe { core::ptr::read_unaligned((scan + 16) as *const u64) };
-            let resp_slot = (scan + 40) as *mut u64;
-            let resp_va = match id2 {
-                0x48dc_f1cb_8ad2_b852 => hhdm_resp_va,
-                0x67cf_3d9d_378a_806f => mm_resp_va,
-                0x9d58_27dc_a881_dd80 => fb_resp_va,
-                0xc5e7_7b6b_397e_7b43 => rsdp_resp_va,
-                0x3e7e_2797_02be_32af => mod_resp_va,
-                0x71ba_7686_3a55_f48b => exec_resp_va,
-                0x95a6_7b81_9a1b_857e => smp_resp_va,
-                _ => 0,
+            let kind = match e.kind {
+                3 => SpanKind::FirmwareTables,
+                _ => SpanKind::Reserved,
             };
-            if resp_va != 0 {
-                unsafe { core::ptr::write_volatile(resp_slot, resp_va) };
-            }
+            handoff.spans[span_out] = PhysMemorySpan {
+                base_phys: e.base,
+                byte_len: e.length,
+                kind,
+                numa_domain: 0,
+                flags: 0,
+            };
+            span_out += 1;
         }
-        scan += 8;
     }
+    handoff.span_count = span_out as u32;
 
     serial_str("[ABANTO-BIOS] Handing off to abanto-kernel.akb @ ");
     serial_hex(entry_rip);
+    serial_str(" rdi=");
+    serial_hex(handoff_va);
     serial_str(" rsp=");
     serial_hex(kstack_top_va);
     serial_str("\n");
 
+    // Transfer control to abanto-kernel.akb using System V x86-64 ABI (RDI = handoff_va).
     unsafe {
         core::arch::asm!(
             "cli",
@@ -1789,8 +1265,10 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
             "sub rsp, 8",
             "mov qword ptr [rsp], 0",
             "xor ebp, ebp",
+            "mov rdi, {handoff}",
             "jmp {entry}",
             stk = in(reg) kstack_top_va,
+            handoff = in(reg) handoff_va,
             entry = in(reg) entry_rip,
             options(noreturn)
         );

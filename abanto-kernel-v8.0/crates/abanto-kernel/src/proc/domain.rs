@@ -13,13 +13,18 @@ use crate::mm::frame::hhdm_offset as _hhdm;
 use crate::mm::paging::{AddressSpace, FLAG_NO_EXECUTE, FLAG_PRESENT, FLAG_USER, FLAG_WRITABLE};
 use crate::proc::adm_mgr;
 use abanto_abi::capability::{CapabilityKind, CapabilityRights, CapabilityToken};
+use abanto_abi::fabric_channel::{
+    FabricNetRequest, ADM_FABRIC_DATA_MAX, ADM_FABRIC_REQ_VA,
+    FABRIC_REQ_FLAG_DOORBELL_RING, FABRIC_REQ_FLAG_ZERO_COPY_GRANT,
+};
 use abanto_abi::gdi::{GdiOp, GdiRequest, ADM_GDI_DATA_MAX, ADM_GDI_DATA_VA, ADM_GDI_REQ_VA};
 use abanto_abi::grant::{GrantCreateRequest, GRANT_MAGIC};
 use abanto_abi::handoff::{BootHandoffBlock, HardwareInventoryHeader, ProcessRole, MAX_HANDOFF_CAPS};
+use abanto_abi::input_ring::{AsutraInputEvent, AsutraInputRing, InputEventKind};
 use abanto_abi::module_lifecycle::{
     AbantoUri, AdmCatalogResponse, AdmLifecycleRequest, AdmModuleListResponse,
-    ADM_LIST_CATALOG, ADM_VFS_DATA_MAX, PKG_KIND_ADM, PKG_KIND_AEP,
-    URI_SCHEME_ABANTO, URI_SCHEME_USB0,
+    ADM_CONTEXT_VA, ADM_LIST_CATALOG, ADM_VFS_DATA_MAX, ADM_VFS_REQ_VA, PKG_KIND_ADM,
+    PKG_KIND_AEP, URI_SCHEME_ABANTO, URI_SCHEME_USB0, VfsOpRequest,
 };
 use abanto_abi::sovereign_call::{KernelVerdict, SovereignCall};
 use abanto_abi::PAGE_SIZE_4K;
@@ -175,6 +180,13 @@ enum AdmExecPhase {
         data_user_va: u64,
         data_cap: u32,
     },
+    RunningVfsDispatch {
+        caller_idx: usize,
+        slot_idx: usize,
+        req_user_va: u64,
+        data_user_va: u64,
+        data_cap: u32,
+    },
 }
 
 static mut DOMAINS: [DomainControlBlock; MAX_DOMAINS] = [const { DomainControlBlock::EMPTY }; MAX_DOMAINS];
@@ -186,6 +198,7 @@ static mut TRAP_LIST_SCRATCH: AdmModuleListResponse = AdmModuleListResponse::EMP
 static mut TRAP_CAT_SCRATCH: AdmCatalogResponse = AdmCatalogResponse::EMPTY;
 static mut TRAP_STORAGE_DATA_SCRATCH: [u8; ADM_VFS_DATA_MAX] = [0u8; ADM_VFS_DATA_MAX];
 static mut TRAP_GDI_DATA_SCRATCH: [u8; ADM_GDI_DATA_MAX] = [0u8; ADM_GDI_DATA_MAX];
+static mut TRAP_FABRIC_DATA_SCRATCH: [u8; ADM_FABRIC_DATA_MAX] = [0u8; ADM_FABRIC_DATA_MAX];
 static NEXT_CAP_HANDLE: AtomicU64 = AtomicU64::new(100);
 static KERNEL_TICKS: AtomicU64 = AtomicU64::new(1);
 static SCHED_LOCK: AtomicBool = AtomicBool::new(false);
@@ -971,6 +984,703 @@ pub extern "C" fn kernel_syscall_dispatch(frame: &mut TrapFrame) -> u64 {
                             Err(v) => frame.rax = v.code() as u64,
                         }
                     }
+                    0x06 => {
+                        let core_idx = smp::current_cpu_id() as usize;
+                        let lba = frame_va;
+                        let nlb = (frame_len as u16).max(1);
+                        let cmd = crate::fabric::nvme_multiqueue::NvmeSqEntry::block_commit(
+                            0,
+                            1,
+                            lba,
+                            nlb.saturating_sub(1),
+                            arg3,
+                        );
+                        match (*core::ptr::addr_of_mut!(crate::fabric::nvme_multiqueue::NVME_MULTIQUEUE))
+                            .submit_on_core(core_idx, cmd)
+                        {
+                            Ok(cid) => frame.rax = cid as u64,
+                            Err(v) => frame.rax = v.code() as u64,
+                        }
+                    }
+                    0x10 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::StorageEndpoint,
+                            CapabilityRights::STORAGE_OP,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<VfsOpRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = VfsOpRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut VfsOpRequest as *mut u8,
+                            size_of::<VfsOpRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<VfsOpRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let data_user_va = req.data_ptr;
+                        let data_cap = req.data_cap;
+                        let in_len = (req.data_len as usize).min(ADM_VFS_DATA_MAX);
+                        let scratch = &mut *core::ptr::addr_of_mut!(TRAP_STORAGE_DATA_SCRATCH);
+                        if data_user_va != 0 && in_len > 0 {
+                            if let Err(v) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
+                                frame.rax = v.code() as u64;
+                                return 0;
+                            }
+                        }
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_vfs_dispatch(&req, &scratch[..in_len]) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        let dcb = &mut *core::ptr::addr_of_mut!(ADM_EXEC_DCB);
+                        dcb.frame.rdi = ADM_CONTEXT_VA;
+                        dcb.frame.rsi = ADM_VFS_REQ_VA;
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningVfsDispatch {
+                                caller_idx: cur_idx,
+                                slot_idx: sb.slot_idx,
+                                req_user_va: frame_va,
+                                data_user_va,
+                                data_cap,
+                            },
+                        );
+                    }
+                    0x11 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::GdiDevice,
+                            CapabilityRights::GDI_DISPATCH,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<GdiRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let dom_id = dom.id;
+                        let mut req = GdiRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut GdiRequest as *mut u8,
+                            size_of::<GdiRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<GdiRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let scratch = &mut *core::ptr::addr_of_mut!(TRAP_GDI_DATA_SCRATCH);
+                        let (op, slot_hint) = match crate::proc::gdi_mgr::pre_prepare_request(
+                            dom_id,
+                            &mut req,
+                            &scratch[..0],
+                        ) {
+                            Ok(v) => v,
+                            Err(st) => {
+                                req.status = st as i32;
+                                let raw_req = core::slice::from_raw_parts(
+                                    &req as *const GdiRequest as *const u8,
+                                    size_of::<GdiRequest>(),
+                                );
+                                let _ = write_user_bytes(&DOMAINS[cur_idx], frame_va, raw_req);
+                                frame.rax = (st as i32) as i64 as u64;
+                                return 0;
+                            }
+                        };
+                        if adm_mgr::has_active_gdi_driver() {
+                            let data_cap = req.data_cap;
+                            wait_and_claim_adm_sandbox(&mut lock_guard);
+                            let sb = match adm_mgr::prepare_gdi_dispatch(op, slot_hint, &req, &[]) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                    let out_cap = (req.data_cap as usize).min(ADM_GDI_DATA_MAX);
+                                    let ret = crate::proc::gdi_mgr::dispatch_gdi_fallback(
+                                        op,
+                                        slot_hint,
+                                        &mut req,
+                                        &mut scratch[..out_cap],
+                                    );
+                                    let raw_req = core::slice::from_raw_parts(
+                                        &req as *const GdiRequest as *const u8,
+                                        size_of::<GdiRequest>(),
+                                    );
+                                    let _ = write_user_bytes(&DOMAINS[cur_idx], frame_va, raw_req);
+                                    frame.rax = ret as u64;
+                                    return 0;
+                                }
+                            };
+                            if !setup_adm_sandbox_dcb(&sb) {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                                return 0;
+                            }
+                            let dcb = &mut *core::ptr::addr_of_mut!(ADM_EXEC_DCB);
+                            dcb.frame.rdi = ADM_CONTEXT_VA;
+                            dcb.frame.rsi = ADM_GDI_REQ_VA;
+                            dcb.frame.rdx = ADM_GDI_DATA_VA;
+                            let (hint_val, has_hint) = match slot_hint {
+                                Some(h) => (h, true),
+                                None => (0, false),
+                            };
+                            return enter_adm_sandbox(
+                                cur_idx,
+                                frame,
+                                &sb,
+                                AdmExecPhase::RunningGdiDispatch {
+                                    caller_idx: cur_idx,
+                                    slot_idx: sb.slot_idx,
+                                    op_raw: op as u32,
+                                    slot_hint: hint_val,
+                                    has_slot_hint: has_hint,
+                                    req_user_va: frame_va,
+                                    data_user_va: 0,
+                                    data_cap,
+                                },
+                            );
+                        } else {
+                            let out_cap = (req.data_cap as usize).min(ADM_GDI_DATA_MAX);
+                            let ret = crate::proc::gdi_mgr::dispatch_gdi_fallback(
+                                op,
+                                slot_hint,
+                                &mut req,
+                                &mut scratch[..out_cap],
+                            );
+                            let raw_req = core::slice::from_raw_parts(
+                                &req as *const GdiRequest as *const u8,
+                                size_of::<GdiRequest>(),
+                            );
+                            let _ = write_user_bytes(&DOMAINS[cur_idx], frame_va, raw_req);
+                            frame.rax = ret as u64;
+                        }
+                    }
+                    0x12 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::PowerControl,
+                            CapabilityRights::POWER_CONTROL,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_power_control() {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        let dcb = &mut *core::ptr::addr_of_mut!(ADM_EXEC_DCB);
+                        dcb.frame.rdi = frame_va;
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningPowerControl {
+                                caller_idx: cur_idx,
+                                mode: frame_va,
+                            },
+                        );
+                    }
+                    0x13 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::InputEventRing,
+                            CapabilityRights::INPUT_READ,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        frame.rax = xhci::poll_all_input_sources() as u64;
+                    }
+                    0x14 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::InputEventRing,
+                            CapabilityRights::INPUT_READ,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let ring_phys = xhci::input_ring_phys();
+                        if ring_phys == 0 {
+                            frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                            return 0;
+                        }
+                        let hid_usage = (frame_va & 0xFF) as u16;
+                        let ascii = ((frame_va >> 8) & 0xFF) as u8;
+                        let modifiers = ((frame_va >> 16) & 0xFF) as u8;
+                        let pressed = ((frame_va >> 24) & 1) != 0;
+                        let mut ev = AsutraInputEvent::EMPTY;
+                        ev.kind = if pressed {
+                            InputEventKind::KeyPress as u16
+                        } else {
+                            InputEventKind::KeyRelease as u16
+                        };
+                        ev.hid_usage = hid_usage;
+                        ev.ascii = ascii;
+                        ev.modifiers = modifiers;
+                        let ring = &*((hhdm_offset() + ring_phys) as *const AsutraInputRing);
+                        match ring.push_event(ev) {
+                            Ok(()) => {
+                                wake_waiting_domains();
+                                frame.rax = KernelVerdict::AkbOk.code() as u64;
+                            }
+                            Err(()) => {
+                                frame.rax = KernelVerdict::ConduitExhausted.code() as u64;
+                            }
+                        }
+                    }
+                    0x15 => {
+                        frame.rax = timer_irq_ticks();
+                    }
+                    0x16 => {
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        let cpu_count = smp::total_cpu_count().max(1);
+                        if (frame_va as usize) >= cpu_count {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        DOMAINS[cur_idx].affinity_core = Some(frame_va as u32);
+                        frame.rax = KernelVerdict::AkbOk.code() as u64;
+                    }
+                    0x20 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let need = size_of::<AdmModuleListResponse>();
+                        if frame_len < need {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let scratch = &mut *core::ptr::addr_of_mut!(TRAP_LIST_SCRATCH);
+                        adm_mgr::fill_active_list_response(scratch);
+                        let raw = core::slice::from_raw_parts(
+                            scratch as *const AdmModuleListResponse as *const u8,
+                            need,
+                        );
+                        match write_user_bytes(dom, frame_va, raw) {
+                            Ok(()) => frame.rax = need as u64,
+                            Err(v) => frame.rax = v.code() as u64,
+                        }
+                    }
+                    0x21 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let need = size_of::<AdmCatalogResponse>();
+                        if frame_len < need {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let scratch = &mut *core::ptr::addr_of_mut!(TRAP_CAT_SCRATCH);
+                        adm_mgr::fill_catalog_response(scratch);
+                        let raw = core::slice::from_raw_parts(
+                            scratch as *const AdmCatalogResponse as *const u8,
+                            need,
+                        );
+                        match write_user_bytes(dom, frame_va, raw) {
+                            Ok(()) => frame.rax = need as u64,
+                            Err(v) => frame.rax = v.code() as u64,
+                        }
+                    }
+                    0x22 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<AdmLifecycleRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = AdmLifecycleRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut AdmLifecycleRequest as *mut u8,
+                            size_of::<AdmLifecycleRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<AdmLifecycleRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let caller_space = dom.space;
+                        let (phys, len, pages) = match adm_mgr::resolve_and_copy_adm_binary(&caller_space, &req) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                frame.rax = KernelVerdict::ArtifactRejected.code() as u64;
+                                return 0;
+                            }
+                        };
+                        let name = &req.name[..(req.name_len as usize).min(32)];
+                        let path = &req.path[..(req.path_len as usize).min(96)];
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb_res = adm_mgr::prepare_install_from_phys(phys, len, name, path, None);
+                        adm_mgr::free_temp_adm_buffer(phys, pages);
+                        let sb = match sb_res {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ArtifactRejected.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !sb.needs_immediate_exec {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = (sb.slot_idx + 1) as u64;
+                            return 0;
+                        }
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningInit {
+                                caller_idx: cur_idx,
+                                slot_idx: sb.slot_idx,
+                            },
+                        );
+                    }
+                    0x23 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<AdmLifecycleRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = AdmLifecycleRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut AdmLifecycleRequest as *mut u8,
+                            size_of::<AdmLifecycleRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<AdmLifecycleRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let Some(slot_idx) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
+                            frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                            return 0;
+                        };
+                        let caller_space = dom.space;
+                        let (new_phys, new_len, new_pages) =
+                            match adm_mgr::resolve_and_copy_adm_binary(&caller_space, &req) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    frame.rax = KernelVerdict::ArtifactRejected.code() as u64;
+                                    return 0;
+                                }
+                            };
+                        let was_running = adm_mgr::slot_was_running(slot_idx);
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_unload(slot_idx) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            adm_mgr::free_temp_adm_buffer(new_phys, new_pages);
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningUnloadForUpdate {
+                                caller_idx: cur_idx,
+                                slot_idx,
+                                was_running,
+                                new_phys,
+                                new_len,
+                                new_pages,
+                                name: req.name,
+                                name_len: req.name_len,
+                                path: req.path,
+                                path_len: req.path_len,
+                            },
+                        );
+                    }
+                    0x24 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<AdmLifecycleRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = AdmLifecycleRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut AdmLifecycleRequest as *mut u8,
+                            size_of::<AdmLifecycleRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<AdmLifecycleRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let Some(slot_idx) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
+                            frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                            return 0;
+                        };
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_unload(slot_idx) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningUnloadForRemove {
+                                caller_idx: cur_idx,
+                                slot_idx,
+                            },
+                        );
+                    }
+                    0x25 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::ModuleManager,
+                            CapabilityRights::MODULE_ADMIN,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<AdmLifecycleRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = AdmLifecycleRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut AdmLifecycleRequest as *mut u8,
+                            size_of::<AdmLifecycleRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<AdmLifecycleRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let Some(slot_idx) = adm_mgr::find_active_slot_by_name_or_path(&req) else {
+                            frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                            return 0;
+                        };
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_run_aep(slot_idx) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningInit {
+                                caller_idx: cur_idx,
+                                slot_idx,
+                            },
+                        );
+                    }
+                    0x30 => {
+                        if let Err(v) = validate_cap(
+                            dom,
+                            arg3,
+                            CapabilityKind::FabricEndpoint,
+                            CapabilityRights::FABRIC_DISPATCH,
+                        ) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        if cur_idx == ADM_SANDBOX_SENTINEL {
+                            frame.rax = KernelVerdict::CapSealMismatch.code() as u64;
+                            return 0;
+                        }
+                        if frame_len < size_of::<FabricNetRequest>() {
+                            frame.rax = KernelVerdict::ArenaOutOfBounds.code() as u64;
+                            return 0;
+                        }
+                        let mut req = FabricNetRequest::EMPTY;
+                        let req_bytes = core::slice::from_raw_parts_mut(
+                            &mut req as *mut FabricNetRequest as *mut u8,
+                            size_of::<FabricNetRequest>(),
+                        );
+                        if let Err(v) = read_user_slice(dom, frame_va, size_of::<FabricNetRequest>(), req_bytes) {
+                            frame.rax = v.code() as u64;
+                            return 0;
+                        }
+                        let is_zero_copy = (req.flags
+                            & (FABRIC_REQ_FLAG_ZERO_COPY_GRANT | FABRIC_REQ_FLAG_DOORBELL_RING))
+                            != 0;
+                        let data_user_va = if is_zero_copy { 0 } else { req.data_ptr };
+                        let data_cap = req.data_cap;
+                        let in_len = if is_zero_copy {
+                            0
+                        } else {
+                            (req.data_len as usize).min(ADM_FABRIC_DATA_MAX)
+                        };
+                        let scratch = &mut *core::ptr::addr_of_mut!(TRAP_FABRIC_DATA_SCRATCH);
+                        if !is_zero_copy && data_user_va != 0 && in_len > 0 {
+                            if let Err(v) = read_user_slice(dom, data_user_va, in_len, &mut scratch[..in_len]) {
+                                frame.rax = v.code() as u64;
+                                return 0;
+                            }
+                        }
+                        wait_and_claim_adm_sandbox(&mut lock_guard);
+                        let sb = match adm_mgr::prepare_fabric_dispatch(&req, &scratch[..in_len]) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                                frame.rax = KernelVerdict::ResourceUnavailable.code() as u64;
+                                return 0;
+                            }
+                        };
+                        if !setup_adm_sandbox_dcb(&sb) {
+                            ADM_SANDBOX_BUSY.store(false, Ordering::Release);
+                            frame.rax = KernelVerdict::DomainQuarantined.code() as u64;
+                            return 0;
+                        }
+                        let dcb = &mut *core::ptr::addr_of_mut!(ADM_EXEC_DCB);
+                        dcb.frame.rdi = ADM_CONTEXT_VA;
+                        dcb.frame.rsi = ADM_FABRIC_REQ_VA;
+                        return enter_adm_sandbox(
+                            cur_idx,
+                            frame,
+                            &sb,
+                            AdmExecPhase::RunningFabricDispatch {
+                                caller_idx: cur_idx,
+                                slot_idx: sb.slot_idx,
+                                req_user_va: frame_va,
+                                data_user_va,
+                                data_cap,
+                            },
+                        );
+                    }
+                    0x31 => {
+                        match crate::proc::grant_map(
+                            dom.id,
+                            cur_idx == ADM_SANDBOX_SENTINEL,
+                            dom.space,
+                            frame_va,
+                            frame_len as u64,
+                            arg3 as u32,
+                        ) {
+                            Ok(mapped_bytes) => frame.rax = mapped_bytes as u64,
+                            Err(v) => frame.rax = v.code() as u64,
+                        }
+                    }
                     _ => {
                         frame.rax = KernelVerdict::InvalidVector.code() as u64;
                     }
@@ -1062,6 +1772,30 @@ unsafe fn setup_adm_sandbox_dcb(sb: &adm_mgr::PreparedSandbox) -> bool {
         dcb.frame.ss = USER_DS as u64;
         dcb.xsave.init_default();
         true
+    }
+}
+
+unsafe fn enter_adm_sandbox(
+    caller_idx: usize,
+    frame: &mut TrapFrame,
+    sb: &adm_mgr::PreparedSandbox,
+    phase: AdmExecPhase,
+) -> u64 {
+    unsafe {
+        // Persist caller registers and XSAVE state before swapping CR3 into the ADM sandbox.
+        DOMAINS[caller_idx].frame = *frame;
+        xsave_save(&mut DOMAINS[caller_idx].xsave);
+        DOMAINS[caller_idx].running_on_cpu = NO_RUNNING_CPU;
+
+        ADM_EXEC_PHASE = phase;
+        let cpu = smp::current_cpu();
+        cpu.current_domain
+            .store(ADM_EXEC_DCB.id as u32, Ordering::Release);
+        cpu.current_domain_idx
+            .store(ADM_SANDBOX_CPU_IDX, Ordering::Release);
+        xsave_restore(&ADM_EXEC_DCB.xsave);
+        *frame = ADM_EXEC_DCB.frame;
+        sb.space.cr3_value(true)
     }
 }
 
@@ -1175,12 +1909,75 @@ unsafe fn handle_adm_sandbox_exit(frame: &mut TrapFrame, exit_code: i64) -> u64 
             }
             AdmExecPhase::RunningFabricDispatch {
                 caller_idx,
-                slot_idx: _,
-                req_user_va: _,
-                data_user_va: _,
-                data_cap: _,
+                slot_idx,
+                req_user_va,
+                data_user_va,
+                data_cap,
             } => {
-                restore_caller_from_sandbox(caller_idx, exit_code as u64, frame)
+                let mut out_req = FabricNetRequest::EMPTY;
+                let scratch = &mut *core::ptr::addr_of_mut!(TRAP_FABRIC_DATA_SCRATCH);
+                let out_limit = (data_cap as usize).min(ADM_FABRIC_DATA_MAX);
+                let ret_val = match adm_mgr::finish_fabric_dispatch(
+                    slot_idx,
+                    &mut out_req,
+                    &mut scratch[..out_limit],
+                ) {
+                    Ok(avail) => {
+                        let caller = &DOMAINS[caller_idx];
+                        if avail > 0 && data_user_va != 0 {
+                            let _ = write_user_bytes(caller, data_user_va, &scratch[..avail]);
+                        }
+                        if data_user_va != 0 {
+                            out_req.data_ptr = data_user_va;
+                        }
+                        out_req.bytes_transferred = avail as u32;
+                        out_req.data_cap = data_cap;
+                        let raw_req = core::slice::from_raw_parts(
+                            &out_req as *const FabricNetRequest as *const u8,
+                            size_of::<FabricNetRequest>(),
+                        );
+                        let _ = write_user_bytes(caller, req_user_va, raw_req);
+                        exit_code as u64
+                    }
+                    Err(_) => KernelVerdict::IommuFaultBlocked.code() as u64,
+                };
+                restore_caller_from_sandbox(caller_idx, ret_val, frame)
+            }
+            AdmExecPhase::RunningVfsDispatch {
+                caller_idx,
+                slot_idx,
+                req_user_va,
+                data_user_va,
+                data_cap,
+            } => {
+                let mut out_req = VfsOpRequest::EMPTY;
+                let scratch = &mut *core::ptr::addr_of_mut!(TRAP_STORAGE_DATA_SCRATCH);
+                let out_limit = (data_cap as usize).min(ADM_VFS_DATA_MAX);
+                let ret_val = match adm_mgr::finish_vfs_dispatch(
+                    slot_idx,
+                    &mut out_req,
+                    &mut scratch[..out_limit],
+                ) {
+                    Ok(avail) => {
+                        let caller = &DOMAINS[caller_idx];
+                        if avail > 0 && data_user_va != 0 {
+                            let _ = write_user_bytes(caller, data_user_va, &scratch[..avail]);
+                        }
+                        if data_user_va != 0 {
+                            out_req.data_ptr = data_user_va;
+                        }
+                        out_req.bytes_transferred = avail as u32;
+                        out_req.data_cap = data_cap;
+                        let raw_req = core::slice::from_raw_parts(
+                            &out_req as *const VfsOpRequest as *const u8,
+                            size_of::<VfsOpRequest>(),
+                        );
+                        let _ = write_user_bytes(caller, req_user_va, raw_req);
+                        exit_code as u64
+                    }
+                    Err(_) => KernelVerdict::IommuFaultBlocked.code() as u64,
+                };
+                restore_caller_from_sandbox(caller_idx, ret_val, frame)
             }
             AdmExecPhase::RunningPowerControl { caller_idx, mode: _ } => {
                 restore_caller_from_sandbox(caller_idx, exit_code as u64, frame)

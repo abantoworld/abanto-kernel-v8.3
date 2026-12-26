@@ -33,26 +33,11 @@ use abanto_abi::module_lifecycle::{
     AEP_GPU_RING_VA, AEP_HEAP_VA, AEP_MAGIC, AEP_RETURN_STUB_VA, AEP_STACK_VA, MAX_CATALOG_MODULES,
     MAX_DYNAMIC_MODULES, PKG_KIND_ADM, PKG_KIND_AEP, URI_APPS, URI_SYSTEM_DRIVERS, VfsOpRequest,
 };
-pub const ADM_ID_FABRIC_NET: u16 = 212;
-pub const ADM_FABRIC_DATA_MAX: usize = 16 * 1024;
-pub const ADM_FABRIC_REQ_VA: u64 = 0x0000_0066_0000_0000;
-pub const ADM_FABRIC_DATA_VA: u64 = 0x0000_0068_0000_0000;
-pub const ADM_FABRIC_RING_VA: u64 = 0x0000_006A_0000_0000;
-pub const FABRIC_REQ_FLAG_ZERO_COPY_GRANT: u32 = 1 << 0;
-pub const FABRIC_REQ_FLAG_DOORBELL_RING: u32 = 1 << 1;
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct FabricFrameRequest {
-    pub op: u32,
-    pub flags: u32,
-    pub data_ptr: u64,
-    pub data_cap: u32,
-    pub bytes_transferred: u32,
-}
-impl FabricFrameRequest {
-    pub const EMPTY: Self = Self { op: 0, flags: 0, data_ptr: 0, data_cap: 0, bytes_transferred: 0 };
-}
+use abanto_abi::fabric_channel::{
+    FabricNetRequest, ADM_FABRIC_DATA_MAX, ADM_FABRIC_DATA_VA, ADM_FABRIC_REQ_VA,
+    ADM_FABRIC_RING_VA, ADM_ID_FABRIC_NET, FABRIC_REQ_FLAG_DOORBELL_RING,
+    FABRIC_REQ_FLAG_ZERO_COPY_GRANT,
+};
 use abanto_abi::{ABANTO_ABI_MAGIC, PAGE_SIZE_4K};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -2108,7 +2093,7 @@ pub fn prepare_power_control() -> Result<PreparedSandbox, &'static str> {
 /// Prepares an isolated Ring-3 call into the active `fabric_net.adm` driver's
 /// `net_dispatch(ctx, req)` entry point, staging `req` and up to 16 KiB payload bytes.
 pub fn prepare_fabric_dispatch(
-    req: &FabricFrameRequest,
+    req: &FabricNetRequest,
     caller_data: &[u8],
 ) -> Result<PreparedSandbox, &'static str> {
     let hhdm = hhdm_offset();
@@ -2139,12 +2124,12 @@ pub fn prepare_fabric_dispatch(
             staged_req.data_ptr = req.data_ptr;
             staged_req.data_cap = (req.data_cap as usize).min(ADM_FABRIC_DATA_MAX) as u32;
             staged_req.bytes_transferred = 0;
-            core::ptr::write_volatile((hhdm + req_phys) as *mut FabricFrameRequest, staged_req);
+            core::ptr::write_volatile((hhdm + req_phys) as *mut FabricNetRequest, staged_req);
         } else {
             staged_req.data_ptr = ADM_FABRIC_DATA_VA;
             staged_req.data_cap = (req.data_cap as usize).min(ADM_FABRIC_DATA_MAX) as u32;
             staged_req.bytes_transferred = 0;
-            core::ptr::write_volatile((hhdm + req_phys) as *mut FabricFrameRequest, staged_req);
+            core::ptr::write_volatile((hhdm + req_phys) as *mut FabricNetRequest, staged_req);
 
             let copy_len = caller_data.len().min(ADM_FABRIC_DATA_MAX);
             if copy_len > 0 {
@@ -2189,10 +2174,10 @@ pub fn prepare_fabric_dispatch(
     }
 }
 
-/// Reads back the updated `FabricFrameRequest` and payload bytes after `net_dispatch` returns.
+/// Reads back the updated `FabricNetRequest` and payload bytes after `net_dispatch` returns.
 pub fn finish_fabric_dispatch(
     slot_idx: usize,
-    out_req: &mut FabricFrameRequest,
+    out_req: &mut FabricNetRequest,
     out_data: &mut [u8],
 ) -> Result<usize, &'static str> {
     let hhdm = hhdm_offset();
@@ -2202,7 +2187,7 @@ pub fn finish_fabric_dispatch(
             .space
             .translate(ADM_FABRIC_REQ_VA)
             .ok_or("Missing ADM_FABRIC_REQ_VA page")?;
-        let mut res_req = core::ptr::read_volatile((hhdm + req_phys) as *const FabricFrameRequest);
+        let mut res_req = core::ptr::read_volatile((hhdm + req_phys) as *const FabricNetRequest);
         let is_doorbell = (res_req.flags & FABRIC_REQ_FLAG_DOORBELL_RING) != 0;
         let use_zero_copy = (res_req.flags & FABRIC_REQ_FLAG_ZERO_COPY_GRANT) != 0;
         if use_zero_copy || is_doorbell {

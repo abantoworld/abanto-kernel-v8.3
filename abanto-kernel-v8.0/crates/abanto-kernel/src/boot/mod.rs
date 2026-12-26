@@ -14,15 +14,28 @@ pub fn register_boot_handoff(ptr: *const AbantoBootHandoff) -> Option<&'static A
     if ptr.is_null() {
         return None;
     }
-    let aligned = (ptr as usize) & 0x7 == 0;
-    if !aligned {
+    let addr = ptr as u64;
+    if (addr & 0x7) != 0 {
         return None;
     }
-    let handoff = unsafe { &*ptr };
+    let upper = addr >> 47;
+    if upper != 0 && upper != 0x1_FFFF {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    let effective_ptr: *const AbantoBootHandoff = if addr < 0xFFFF_8000_0000_0000 {
+        0xFFFF_8000_0000_0000u64.wrapping_add(addr) as *const AbantoBootHandoff
+    } else {
+        ptr
+    };
+    #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+    let effective_ptr: *const AbantoBootHandoff = ptr;
+
+    let handoff = unsafe { &*effective_ptr };
     if !handoff.is_valid() {
         return None;
     }
-    HANDOFF_PTR.store(ptr as *mut AbantoBootHandoff, Ordering::Release);
+    HANDOFF_PTR.store(effective_ptr as *mut AbantoBootHandoff, Ordering::Release);
     Some(handoff)
 }
 

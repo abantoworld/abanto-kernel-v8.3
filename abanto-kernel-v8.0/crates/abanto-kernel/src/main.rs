@@ -32,7 +32,7 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[link_section = ".text._start"]
 #[no_mangle]
-pub extern "C" fn _start(handoff_ptr: *const AbantoBootHandoff) -> ! {
+pub unsafe extern "sysv64" fn _start(handoff_ptr: *const AbantoBootHandoff) -> ! {
     arch::serial::init_com1();
     kprintln!("============================================================");
     kprintln!("  ABANTO-KERNEL v8.1 (Sovereign Pure-Hybrid Nucleus)");
