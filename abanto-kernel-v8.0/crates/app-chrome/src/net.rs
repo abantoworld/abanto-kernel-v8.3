@@ -80,7 +80,7 @@ fn ensure_net_doorbell(net_sock_cap: u64) -> (u64, u64) {
     bind_req.flags |= FABRIC_REQ_FLAG_DOORBELL_RING;
     bind_req.data_ptr = db_grant_id;
     bind_req.data_cap = core::mem::size_of::<DoorbellRingHeader>() as u32;
-    bind_req.conduit_slot = (db_id & 0x7FFF_FFFF) as i32;
+    bind_req.conduit_slot = (db_id & 0x7FFF_FFFF) as u32;
     if ab_net_channel_dispatch(net_sock_cap, &mut bind_req) < 0 {
         let _ = ab_grant_revoke(db_grant_id);
         return (0, 0);
@@ -617,14 +617,14 @@ pub fn fetch_live_url(
             FabricProto::Http1 as u8
         };
         open_req.tls_version = if current.tls { 13 } else { 0 };
-        let fd = ab_net_channel_dispatch(net_sock_cap, &mut open_req);
-        if fd < 0 {
+        let conduit_id = ab_net_channel_dispatch(net_sock_cap, &mut open_req);
+        if conduit_id < 0 {
             return Err(FetchError::ConnectFailed);
         }
-        let conduit_slot = if open_req.conduit_slot >= 0 {
+        let conduit_slot: u32 = if open_req.conduit_slot != 0 && open_req.conduit_slot != u32::MAX {
             open_req.conduit_slot
         } else {
-            fd as i32
+            conduit_id as u32
         };
 
         // 3. TCP Connect (with optional TFO + BBR managed by netstack.adm).
@@ -696,13 +696,20 @@ pub fn fetch_live_url(
             };
             let tx_desc = DoorbellDesc::net_batch(
                 DB_OP_NET_TX,
-                conduit_slot,
+                (conduit_slot & 0x7FFF_FFFF) as i32,
                 grant_id,
                 0,
                 req_len as u32,
                 conduit_slot as u64,
             );
-            let poll_desc = DoorbellDesc::net_batch(DB_OP_NET_POLL, conduit_slot, 0, 0, 0, 1);
+            let poll_desc = DoorbellDesc::net_batch(
+                DB_OP_NET_POLL,
+                (conduit_slot & 0x7FFF_FFFF) as i32,
+                0,
+                0,
+                0,
+                1,
+            );
             if db_hdr.try_push(&tx_desc).is_ok() {
                 let mut batch = 1u64;
                 if db_hdr.try_push(&poll_desc).is_ok() {
@@ -724,7 +731,7 @@ pub fn fetch_live_url(
             send_req.conduit_slot = conduit_slot;
             send_req.port = current.port;
             send_req.tls_version = if current.tls { 13 } else { 0 };
-            send_req.alpn_proto = alpn;
+            send_req.alpn_proto = (alpn & 0xFF) as u8;
             if grant_id != 0 {
                 send_req.flags |= FABRIC_REQ_FLAG_ZERO_COPY_GRANT;
                 send_req.data_ptr = grant_id;
@@ -757,7 +764,7 @@ pub fn fetch_live_url(
                 };
                 let batch_desc = DoorbellDesc::net_batch(
                     DB_OP_NET_BATCH,
-                    conduit_slot,
+                    (conduit_slot & 0x7FFF_FFFF) as i32,
                     0,
                     0,
                     0,
