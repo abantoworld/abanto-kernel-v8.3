@@ -9,28 +9,51 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 static HANDOFF_PTR: AtomicPtr<AbantoBootHandoff> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Records and validates the `ABANTO-BOOT v1` handoff block passed in `RDI`.
-pub fn register_boot_handoff(ptr: *const AbantoBootHandoff) -> Option<&'static AbantoBootHandoff> {
-    if ptr.is_null() {
+fn resolve_handoff_ptr(raw_addr: u64) -> Option<*const AbantoBootHandoff> {
+    if raw_addr == 0 || (raw_addr & 0x7) != 0 {
         return None;
     }
-    let addr = ptr as u64;
-    if (addr & 0x7) != 0 {
-        return None;
-    }
-    let upper = addr >> 47;
+    let upper = raw_addr >> 47;
     if upper != 0 && upper != 0x1_FFFF {
         return None;
     }
     #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    let effective_ptr: *const AbantoBootHandoff = if addr < 0xFFFF_8000_0000_0000 {
-        0xFFFF_8000_0000_0000u64.wrapping_add(addr) as *const AbantoBootHandoff
+    let effective_ptr: *const AbantoBootHandoff = if raw_addr < 0xFFFF_8000_0000_0000 {
+        0xFFFF_8000_0000_0000u64.wrapping_add(raw_addr) as *const AbantoBootHandoff
     } else {
-        ptr
+        raw_addr as *const AbantoBootHandoff
     };
     #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-    let effective_ptr: *const AbantoBootHandoff = ptr;
+    let effective_ptr: *const AbantoBootHandoff = raw_addr as *const AbantoBootHandoff;
+    Some(effective_ptr)
+}
 
+/// Safely reads the first header fields (`magic`, `version`) for boot diagnostics.
+pub fn peek_handoff_header(raw_addr: u64) -> (u64, u32) {
+    let Some(effective_ptr) = resolve_handoff_ptr(raw_addr) else {
+        return (0, 0);
+    };
+    unsafe {
+        let base = effective_ptr as *const u8;
+        let magic = core::ptr::read_volatile(base as *const u64);
+        let version = core::ptr::read_volatile(base.add(8) as *const u32);
+        (magic, version)
+    }
+}
+
+/// Records and validates the `ABANTO-BOOT v1` handoff block passed in `RDI`.
+pub fn register_boot_handoff(raw_addr: u64) -> Option<&'static AbantoBootHandoff> {
+    let effective_ptr = resolve_handoff_ptr(raw_addr)?;
+    let (magic, version) = unsafe {
+        let base = effective_ptr as *const u8;
+        (
+            core::ptr::read_volatile(base as *const u64),
+            core::ptr::read_volatile(base.add(8) as *const u32),
+        )
+    };
+    if magic != ABANTO_BOOT_MAGIC || version != ABANTO_BOOT_VERSION {
+        return None;
+    }
     let handoff = unsafe { &*effective_ptr };
     if !handoff.is_valid() {
         return None;

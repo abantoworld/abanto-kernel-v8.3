@@ -718,20 +718,38 @@ pub extern "efiapi" fn efi_main(image_handle: usize, system_table: *mut EfiSyste
 
     let kstack = HHDM_BASE + pool.alloc_pages(16) + 16 * 4096;
 
-    // Transfer control to abanto-kernel.akb using System V x86-64 ABI (RDI = handoff_va).
+    // Ensure handoff pages are mapped in both identity and HHDM even on >16 GiB systems.
+    let handoff_end = handoff_phys.saturating_add((handoff_pages * 4096) as u64);
+    if handoff_end > 16 * 1024 * 1024 * 1024 {
+        for p in 0..handoff_pages {
+            let pa = handoff_phys + (p * 4096) as u64;
+            map_4k(&mut pool, pml4, pa, pa, 3);
+            map_4k(&mut pool, pml4, HHDM_BASE + pa, pa, 3);
+        }
+        unsafe {
+            core::arch::asm!("mov cr3, {}", in(reg) pml4 as u64, options(nostack));
+        }
+    }
+
+    unsafe {
+        core::ptr::write_volatile(&mut handoff.magic, ABANTO_BOOT_MAGIC);
+        core::ptr::write_volatile(&mut handoff.version, ABANTO_BOOT_VERSION);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+    // Transfer control to abanto-kernel.akb using System V x86-64 ABI with pinned non-overlapping regs.
     unsafe {
         core::arch::asm!(
             "cli",
-            "mov rsp, {stk}",
+            "mov rsp, rsi",
             "and rsp, -16",
             "sub rsp, 8",
             "mov qword ptr [rsp], 0",
             "xor ebp, ebp",
-            "mov rdi, {handoff}",
-            "jmp {entry}",
-            stk = in(reg) kstack,
-            handoff = in(reg) handoff_va,
-            entry = in(reg) entry_rip,
+            "jmp rax",
+            in("rdi") handoff_va,
+            in("rsi") kstack,
+            in("rax") entry_rip,
             options(noreturn)
         );
     }

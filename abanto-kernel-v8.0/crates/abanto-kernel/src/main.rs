@@ -20,7 +20,7 @@ pub mod nucleus;
 pub mod proc;
 pub mod sched;
 
-use abanto_abi::boot_handoff::{AbantoBootHandoff, BootTopologyMode, CapsuleRole};
+use abanto_abi::boot_handoff::{BootTopologyMode, CapsuleRole};
 use abanto_abi::handoff::HardwareInventoryHeader;
 use core::panic::PanicInfo;
 
@@ -32,14 +32,22 @@ fn panic(info: &PanicInfo) -> ! {
 
 #[link_section = ".text._start"]
 #[no_mangle]
-pub unsafe extern "sysv64" fn _start(handoff_ptr: *const AbantoBootHandoff) -> ! {
+pub unsafe extern "sysv64" fn _start(handoff_raw: u64) -> ! {
     arch::serial::init_com1();
     kprintln!("============================================================");
     kprintln!("  ABANTO-KERNEL v8.1 (Sovereign Pure-Hybrid Nucleus)");
     kprintln!("  ABANTO-BOOT v1 | #![no_std] | Zero-Heap | Zero-Foreign");
     kprintln!("============================================================");
 
-    let Some(handoff) = boot::register_boot_handoff(handoff_ptr) else {
+    let (magic_raw, ver_raw) = boot::peek_handoff_header(handoff_raw);
+    kprintln!(
+        "[BOOT] RDI={:#x} magic={:#x} ver={:#x}",
+        handoff_raw,
+        magic_raw,
+        ver_raw
+    );
+
+    let Some(handoff) = boot::register_boot_handoff(handoff_raw) else {
         kprintln!("[BOOT] Invalid or missing ABANTO-BOOT v1 handoff in RDI.");
         arch::cpu::halt_forever();
     };

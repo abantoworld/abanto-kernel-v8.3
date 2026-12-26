@@ -1248,28 +1248,41 @@ pub extern "C" fn stage2_64_rust_entry() -> ! {
     }
     handoff.span_count = span_out as u32;
 
+    unsafe {
+        core::ptr::write_volatile(&mut handoff.magic, ABANTO_BOOT_MAGIC);
+        core::ptr::write_volatile(&mut handoff.version, ABANTO_BOOT_VERSION);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+
+    let magic_check = unsafe { core::ptr::read_volatile(&handoff.magic) };
+    let ver_check = unsafe { core::ptr::read_volatile(&handoff.version) };
     serial_str("[ABANTO-BIOS] Handing off to abanto-kernel.akb @ ");
     serial_hex(entry_rip);
     serial_str(" rdi=");
     serial_hex(handoff_va);
+    serial_str(" phys=");
+    serial_hex(handoff_phys);
+    serial_str(" magic=");
+    serial_hex(magic_check);
+    serial_str(" ver=");
+    serial_hex(ver_check as u64);
     serial_str(" rsp=");
     serial_hex(kstack_top_va);
     serial_str("\n");
 
-    // Transfer control to abanto-kernel.akb using System V x86-64 ABI (RDI = handoff_va).
+    // Transfer control to abanto-kernel.akb using System V x86-64 ABI with pinned non-overlapping regs.
     unsafe {
         core::arch::asm!(
             "cli",
-            "mov rsp, {stk}",
+            "mov rsp, rsi",
             "and rsp, -16",
             "sub rsp, 8",
             "mov qword ptr [rsp], 0",
             "xor ebp, ebp",
-            "mov rdi, {handoff}",
-            "jmp {entry}",
-            stk = in(reg) kstack_top_va,
-            handoff = in(reg) handoff_va,
-            entry = in(reg) entry_rip,
+            "jmp rax",
+            in("rdi") handoff_va,
+            in("rsi") kstack_top_va,
+            in("rax") entry_rip,
             options(noreturn)
         );
     }
