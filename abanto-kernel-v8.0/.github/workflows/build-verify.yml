@@ -1,0 +1,159 @@
+name: ABANTO-KERNEL Build & Verify
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-verify:
+    name: Verify Bundle, Zero-Heap, C SDK, Release Image & Headless QEMU Boot
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Verify SHA-256 sync between bundle scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          HASH_ROOT="$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')"
+          HASH_PUB="$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')"
+          echo "abanto-kernel-v8.0.py:        ${HASH_ROOT}"
+          echo "public/abanto-kernel-v8.0.py: ${HASH_PUB}"
+          test "${HASH_ROOT}" = "${HASH_PUB}"
+          python3 abanto-kernel-v8.0.py verify
+          python3 public/abanto-kernel-v8.0.py verify
+
+      - name: Install system build and QEMU dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            llvm \
+            qemu-system-x86 \
+            ovmf
+
+      - name: Install Rust nightly toolchain and bare-metal targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly \
+            --profile minimal \
+            --component rust-src,llvm-tools-preview \
+            --target x86_64-unknown-none,x86_64-unknown-uefi
+          rustup default nightly
+          rustc --version
+          cargo --version
+          clang --version
+
+      - name: Extract workspace bundle and enforce zero alloc / std:: usage
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 abanto-kernel-v8.0.py init --force --yes
+          python3 - <<'PY'
+          import os, re, sys
+
+          pat = re.compile(r"\b(?:extern\s+crate\s+alloc|use\s+alloc::|alloc::|std::)\b")
+          hits = []
+          root = os.path.join("abanto-kernel-v8.0", "crates")
+          for dp, _, fns in os.walk(root):
+              for fn in sorted(fns):
+                  if not fn.endswith(".rs"):
+                      continue
+                  fp = os.path.join(dp, fn)
+                  in_block = False
+                  with open(fp, "r", encoding="utf-8") as fh:
+                      for lineno, line in enumerate(fh, 1):
+                          s = line
+                          if in_block:
+                              if "*/" in s:
+                                  s = s.split("*/", 1)[1]
+                                  in_block = False
+                              else:
+                                  continue
+                          while "/*" in s:
+                              pre, rest = s.split("/*", 1)
+                              if "*/" in rest:
+                                  s = pre + rest.split("*/", 1)[1]
+                              else:
+                                  s = pre
+                                  in_block = True
+                                  break
+                          code = s.split("//", 1)[0]
+                          if pat.search(code):
+                              hits.append(f"{fp}:{lineno}: {code.strip()}")
+          if hits:
+              print("ERROR: Forbidden alloc or std:: usage detected under crates/:")
+              for h in hits:
+                  print("  " + h)
+              sys.exit(1)
+          print("OK: Zero alloc / std:: usage verified across abanto-kernel-v8.0/crates/.")
+          PY
+
+      - name: Compile freestanding C SDK examples
+        working-directory: abanto-kernel-v8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build_c_abi.sh
+
+      - name: Build release disk image
+        working-directory: abanto-kernel-v8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo xtask build --release
+          ls -lh build/abanto.img
+
+      - name: Run 25-second headless QEMU boot test and verify markers
+        working-directory: abanto-kernel-v8.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f serial.log
+          set +e
+          timeout 25s qemu-system-x86_64 \
+            -machine pc \
+            -cpu Skylake-Server,+pku \
+            -vga std \
+            -m 256M \
+            -smp 4 \
+            -drive format=raw,file=build/abanto.img \
+            -boot c \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot
+          RC=$?
+          set -e
+          if [ "${RC}" -ne 0 ] && [ "${RC}" -ne 124 ]; then
+            echo "ERROR: QEMU exited unexpectedly with status ${RC}"
+            exit "${RC}"
+          fi
+          echo "=== serial.log ==="
+          test -s serial.log
+          cat serial.log
+          echo "=== marker verification ==="
+          grep -Eq "ABANTO|Ring-3|PQC|OK" serial.log
+          echo "OK: Boot markers detected in serial.log."
+
+      - name: Upload build image and serial boot log artifacts
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: abanto-kernel-build-and-boot-logs
+          path: |
+            abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/serial.log
+          if-no-files-found: warn

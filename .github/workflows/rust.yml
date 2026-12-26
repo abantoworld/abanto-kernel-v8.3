@@ -1,0 +1,98 @@
+name: ABANTO-KERNEL v8.0 Native Build & QEMU Boot Verify
+
+on:
+  push:
+    branches: [ main, master, "v8*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-boot:
+    name: Native Rust/Clang Build & QEMU Boot
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Verify Bundle Integrity & Sync
+        run: |
+          SHA_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
+          SHA_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
+          echo "Root SHA256:   $SHA_ROOT"
+          echo "Public SHA256: $SHA_PUB"
+          if [ "$SHA_ROOT" != "$SHA_PUB" ]; then
+            echo "ERROR: Bundle SHA-256 mismatch!"
+            exit 1
+          fi
+
+      - name: Install Native Toolchain (Clang, LLD, QEMU)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm qemu-system-x86 ovmf python3
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+          components: rust-src, llvm-tools-preview
+
+      - name: Unpack ABANTO-KERNEL v8.0 Bundle
+        run: |
+          python3 abanto-kernel-v8.0.py init --force --yes
+          test -d abanto-kernel-v8.0
+
+      - name: Verify Zero-Heap & #![no_std] Static Rules
+        run: |
+          cd abanto-kernel-v8.0
+          ! grep -rn "extern crate alloc" crates/
+          ! grep -rn "std::" crates/
+
+      - name: Compile Freestanding C ABI Examples (Clang + LLD)
+        run: |
+          cd abanto-kernel-v8.0
+          mkdir -p build/c_abi
+          clang --target=x86_64-unknown-none-elf -fuse-ld=lld \
+            -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
+            -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all -O2 \
+            -Icrates/abanto-sdk/include \
+            crates/abanto-sdk/examples/hello_c_app.c -o build/c_abi/hello_c_app.elf
+          clang --target=x86_64-unknown-none-elf -fuse-ld=lld \
+            -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
+            -Wl,-no-pie -Wl,--unresolved-symbols=ignore-all -O2 \
+            -Icrates/abanto-sdk/include \
+            crates/abanto-sdk/examples/hello_c_drv.c -o build/c_abi/hello_c_drv.elf
+
+      - name: Build Kernel, OS, GUI & PQC-Sealed Image (xtask)
+        run: |
+          cd abanto-kernel-v8.0
+          cargo xtask build --release
+
+      - name: Run Headless QEMU Boot & Serial Verification
+        run: |
+          cd abanto-kernel-v8.0
+          timeout 25s qemu-system-x86_64 \
+            -machine pc \
+            -cpu Skylake-Server,+pku \
+            -vga std \
+            -m 256M \
+            -smp 4 \
+            -drive format=raw,file=build/abanto.img \
+            -boot c \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot || true
+
+          echo "=== QEMU Serial Boot Output ==="
+          cat serial.log
+          grep -E "ABANTO|Ring-3|PQC|OK" serial.log || (echo "Boot log missing expected markers" && exit 1)
+
+      - name: Upload Build Artifacts & Boot Logs
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: abanto-v8-build-artifacts
+          path: |
+            abanto-kernel-v8.0/build/abanto.img
+            abanto-kernel-v8.0/serial.log

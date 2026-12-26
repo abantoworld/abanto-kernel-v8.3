@@ -1,0 +1,118 @@
+name: Publish ABANTO-KERNEL v8.1 Official Release
+
+on:
+  push:
+    tags:
+      - "v8.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g., v8.1.0)"
+        required: true
+        default: "v8.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-release:
+    name: Build & Publish Official Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Verify Bundle Integrity & Sync (179 Files)
+        run: |
+          SHA_ROOT=$(sha256sum abanto-kernel-v8.0.py | awk '{print $1}')
+          SHA_PUB=$(sha256sum public/abanto-kernel-v8.0.py | awk '{print $1}')
+          if [ "$SHA_ROOT" != "$SHA_PUB" ]; then
+            echo "ERROR: Bundle SHA-256 mismatch!"
+            exit 1
+          fi
+
+      - name: Install Native Toolchain (Clang, LLD, QEMU)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm qemu-system-x86 ovmf python3 gzip
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+          components: rust-src, llvm-tools-preview
+
+      - name: Unpack Workspace & Verify Zero-Heap Rules
+        run: |
+          python3 abanto-kernel-v8.0.py init --force --yes
+          cd abanto-kernel-v8.0
+          ! grep -rn "extern crate alloc" crates/
+          ! grep -rn "std::" crates/
+
+      - name: Compile C ABI Examples & Build Release Image
+        run: |
+          cd abanto-kernel-v8.0
+          bash scripts/build_c_abi.sh
+          cargo xtask build --release
+
+      - name: Verify Clean Headless QEMU Boot
+        run: |
+          cd abanto-kernel-v8.0
+          timeout 25s qemu-system-x86_64 \
+            -machine pc \
+            -cpu Skylake-Server,+pku \
+            -vga std \
+            -m 256M \
+            -smp 4 \
+            -drive format=raw,file=build/abanto.img \
+            -boot c \
+            -display none \
+            -serial file:serial.log \
+            -no-reboot || true
+
+          grep -q "abanto-os>" serial.log
+          grep -q "ASUTRA-GUI" serial.log
+          ! grep -q "FAULT #PF" serial.log
+
+      - name: Package Release Assets & SHA256SUMS
+        run: |
+          mkdir -p release_assets
+          cp abanto-kernel-v8.0.py release_assets/abanto-kernel-v8.0.py
+          cp abanto-kernel-v8.0/build/abanto.img release_assets/abanto-v8.1-x86_64-uefi.img
+          gzip -9 -k release_assets/abanto-v8.1-x86_64-uefi.img
+          cp abanto-kernel-v8.0/serial.log release_assets/qemu-boot-serial.log
+          cd release_assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          name: "ABANTO-KERNEL v8.1 (${{ inputs.tag_name || github.ref_name }}) — 100% #![no_std] Zero-Heap Microkernel OS"
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## ABANTO-KERNEL v8.0 / v8.1 Official Release
+
+            A 100% `#![no_std]`, strictly **Zero-Heap** x86_64 UEFI operating system written in Rust with CHERI spatial bounds, SMP support, and Post-Quantum Cryptography (PQC).
+
+            ### Key Highlights
+            - **Modular Architecture:** Isolated Ring-0 `abanto-kernel.akb`, Ring-3 `abanto-os.aos` (`ABI v8.2`), and `asutra-gui.aui` (`GDI v1.0` UEFI GOP/AVX2 compositor).
+            - **Universal Freestanding C ABI:** Full C/C++/Zig support via `abanto_sdk.h` (`.aep` apps) and `abanto_drv.h` (`.adm` external drivers).
+            - **Post-Quantum Security (`AEP8` v2 & `ADM8` v2):** ML-KEM-512 + SHAKE-256 + ChaCha20-Poly1305 + SHA3-256 tamper-proof sealing and zero-heap in-place decryption.
+            - **Verified 179-File Self-Contained Bundle:** Single-script reproducible workspace (`abanto-kernel-v8.0.py`).
+
+            ### Quick QEMU Boot Command
+            ```bash
+            gunzip -k abanto-v8.1-x86_64-uefi.img.gz
+            qemu-system-x86_64 -machine pc -cpu Skylake-Server,+pku -vga std -m 256M -smp 4 \
+              -drive format=raw,file=abanto-v8.1-x86_64-uefi.img -boot c -serial stdio -no-reboot
+            ```
+          files: |
+            release_assets/abanto-kernel-v8.0.py
+            release_assets/abanto-v8.1-x86_64-uefi.img.gz
+            release_assets/qemu-boot-serial.log
+            release_assets/SHA256SUMS.txt
