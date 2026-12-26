@@ -43,24 +43,30 @@ const NVME_DEFAULT_SECTORS: u64 = 32_768; // 16 MiB persistent backing image
 static mut NVME_ENGINE: NvmePersistEngine = NvmePersistEngine::EMPTY;
 static mut NVME_CONDUIT_ID: u64 = 0;
 
-extern "C" fn nvme_lba_load_cb(_ctx: *mut u8, lba: u64, out_buf: *mut u8) -> i32 {
-    if out_buf.is_null() {
+extern "C" fn nvme_lba_load_cb(lba: u64, count: u16, out_buf: *mut u8) -> i32 {
+    if out_buf.is_null() || count == 0 {
         return KernelVerdict::ArenaOutOfBounds.code() as i32;
     }
+    let Some(byte_len) = (count as usize).checked_mul(NVME_PERSIST_SECTOR_BYTES) else {
+        return KernelVerdict::ArenaOutOfBounds.code() as i32;
+    };
     let eng = unsafe { &mut *core::ptr::addr_of_mut!(NVME_ENGINE) };
-    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, NVME_PERSIST_SECTOR_BYTES) };
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, byte_len) };
     match eng.lba_load_into(lba, dst) {
         Ok(()) => KernelVerdict::AkbOk.code() as i32,
         Err(v) => v.code() as i32,
     }
 }
 
-extern "C" fn nvme_lba_store_cb(_ctx: *mut u8, lba: u64, in_buf: *const u8) -> i32 {
-    if in_buf.is_null() {
+extern "C" fn nvme_lba_store_cb(lba: u64, count: u16, in_buf: *const u8) -> i32 {
+    if in_buf.is_null() || count == 0 {
         return KernelVerdict::ArenaOutOfBounds.code() as i32;
     }
+    let Some(byte_len) = (count as usize).checked_mul(NVME_PERSIST_SECTOR_BYTES) else {
+        return KernelVerdict::ArenaOutOfBounds.code() as i32;
+    };
     let eng = unsafe { &mut *core::ptr::addr_of_mut!(NVME_ENGINE) };
-    let src = unsafe { core::slice::from_raw_parts(in_buf, NVME_PERSIST_SECTOR_BYTES) };
+    let src = unsafe { core::slice::from_raw_parts(in_buf, byte_len) };
     match eng.lba_store_from(lba, src) {
         Ok(()) => KernelVerdict::AkbOk.code() as i32,
         Err(v) => v.code() as i32,
